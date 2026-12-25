@@ -22,7 +22,13 @@
     "vc-interop": "tsx packages/vc-api/src/run-suites.ts"
   },
   "pnpm": {
-    "onlyBuiltDependencies": ["esbuild"]
+    "onlyBuiltDependencies": ["esbuild"],
+    "overrides": {
+      "undici@6": "6.29.2",
+      "ws@8": "8.23.4",
+      "fast-uri@3": "3.1.9",
+      "underscore@1": "1.13.9"
+    }
   },
   "devDependencies": {
     "@rwaix/adapter-compute": "workspace:*",
