@@ -33,7 +33,7 @@ deploy/install-ubuntu.sh --https-port 8443
 
 `postgres`, `anvil-a`, `anvil-b`, and `api` use `restart: unless-stopped`. The `deploy` service stays `restart: "no"` because it is a one-shot broadcast. Anvil has no volume, so a restarted Anvil container is an empty chain and compose does not run `Deploy.s.sol` again.
 
-A boot example is `deploy/rwaix.service`. Edit `WorkingDirectory`, `POSTGRES_PASSWORD`, and `DID_AUTHORITY`, then:
+A boot example is `deploy/rwaix.service`. Edit `WorkingDirectory` and `DID_AUTHORITY`. Put `POSTGRES_PASSWORD` in the compose `.env` file or in an `EnvironmentFile`, then:
 
 ```bash
 sudo cp deploy/rwaix.service /etc/systemd/system/rwaix.service
