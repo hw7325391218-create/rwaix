@@ -7,6 +7,25 @@ import { ManualClock, digestPrefixed, keyFromSeed, signRequest } from "@rwaix/pr
 import { ReferenceService } from "@rwaix/sdk";
 import { journalLength, loadDocument, openPglite, saveDocument } from "../src/index.js";
 
+test("a failed journal entry rolls back both document inserts and updates", async (t) => {
+  const sql = await openPglite();
+  t.after(() => sql.close());
+  await sql.exec("ALTER TABLE journal ADD CONSTRAINT test_action CHECK (action <> 'reject')");
+  const now = "2026-10-11T00:00:00Z";
+  await saveDocument(sql, "service", "existing", { version: 1 }, now, "create");
+  await saveDocument(sql, "service", "existing", { version: 2 }, now, "update");
+
+  for (const id of ["existing", "new"]) {
+    await assert.rejects(saveDocument(sql, "service", id, { version: 3 }, now, "reject"), { code: "23514" });
+  }
+  assert.deepEqual(await loadDocument(sql, "service", "existing"), { version: 2 });
+  assert.equal(await loadDocument(sql, "service", "new"), undefined);
+  assert.deepEqual(await sql.query("SELECT recorded_at, action, doc_id, body FROM journal ORDER BY seq"), [
+    { recorded_at: now, action: "create", doc_id: "existing", body: { version: 1 } },
+    { recorded_at: now, action: "update", doc_id: "existing", body: { version: 2 } },
+  ]);
+});
+
 test("postgres snapshot survives a new process directory", async () => {
   const dir = await mkdtemp(join(tmpdir(), "rwaix-pg-"));
   const clock = new ManualClock("2026-10-11T00:00:00Z");

@@ -50,8 +50,10 @@ if [ -n "$HTTPS_PORT" ]; then
   cat > deploy/Caddyfile <<EOF
 {
   admin off
+  auto_https disable_redirects
 }
 https://127.0.0.1:${HTTPS_PORT} {
+  bind 127.0.0.1
   tls internal
   reverse_proxy 127.0.0.1:8787
 }

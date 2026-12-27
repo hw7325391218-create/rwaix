@@ -11,16 +11,19 @@ const reportRoot = join(root, "reports/vc-interop");
 const suites = [
   {
     id: "vc-data-model-2.0",
+    cases: 59,
     repo: "https://github.com/w3c/vc-data-model-2.0-test-suite.git",
     commit: "62836458636bd1b8309214626ec8fc85de43f8bd",
   },
   {
     id: "vc-di-eddsa",
+    cases: 44,
     repo: "https://github.com/w3c/vc-di-eddsa-test-suite.git",
     commit: "1e86cc4ca16d77eb76cd15e3905a624bc16c0879",
   },
   {
     id: "vc-di-ecdsa",
+    cases: 51,
     repo: "https://github.com/w3c/vc-di-ecdsa-test-suite.git",
     commit: "94dca21d8c1c7ad3dc31f21144d4d957567726b5",
   },
@@ -67,7 +70,11 @@ function localConfig(base: string, eddsaDid: string, ecdsaDid: string): string {
 
 function run(command: string, args: string[], cwd: string): Promise<{ code: number; output: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (/^(RWAIX_|POSTGRES_|CHAIN_[AB]_RPC$|DATABASE_URL$|.*PRIVATE_KEY$|.*MNEMONIC$)/.test(key)) delete env[key];
+    }
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
     child.stdout.on("data", (chunk: Buffer) => {
       output += chunk.toString();
@@ -118,28 +125,11 @@ function tallyTests(node: unknown, tally = { passing: 0, failing: 0, pending: 0 
   return tally;
 }
 
-async function counts(dir: string, output: string): Promise<{ passing: number; failing: number; pending: number }> {
-  try {
-    const report = JSON.parse(await readFile(join(dir, "reports/index.json"), "utf8")) as unknown;
-    return tallyTests(report);
-  } catch {
-    return {
-      passing: Number(output.match(/(\d+)\s+passing/)?.[1] ?? (output.match(/✓/g) ?? []).length),
-      failing: Number(output.match(/(\d+)\s+failing/)?.[1] ?? (output.match(/❌/g) ?? []).length),
-      pending: Number(output.match(/(\d+)\s+pending/)?.[1] ?? 0),
-    };
-  }
-}
-
 async function copyReport(dir: string, id: string): Promise<void> {
   const source = join(dir, "reports");
   const target = join(reportRoot, id);
   await rm(target, { recursive: true, force: true });
-  try {
-    await cp(source, target, { recursive: true });
-  } catch {
-    await mkdir(target, { recursive: true });
-  }
+  await cp(source, target, { recursive: true });
 }
 
 const started = await startVcApi({ host: "127.0.0.1", port: 0 });
@@ -151,15 +141,27 @@ const summary: Array<Record<string, unknown>> = [];
 let failed = false;
 try {
   await mkdir(reportRoot, { recursive: true });
+  await rm(join(reportRoot, "summary.json"), { force: true });
   for (const suite of suites) {
     const dir = await ensureSuite(suite);
     await writeFile(join(dir, "localConfig.cjs"), localConfig(base, started.eddsaDid, started.ecdsaDid));
+    await mkdir(join(dir, "reports"), { recursive: true });
+    await rm(join(dir, "reports/index.json"), { force: true });
     const result = await run("npm", ["test"], dir);
     await copyReport(dir, suite.id);
     await writeFile(join(reportRoot, suite.id, "mocha.log"), result.output);
-    const tally = await counts(dir, result.output);
-    summary.push({ suite: suite.id, commit: suite.commit, exitCode: result.code, ...tally });
-    if (result.code !== 0) failed = true;
+    const report = JSON.parse(await readFile(join(reportRoot, suite.id, "index.json"), "utf8")) as {
+      matrices: Array<{ rows: unknown[] }>;
+    };
+    // Preserve the historical totals. Most tests appear in both suites and rows.
+    const tally = tallyTests(report);
+    const cases = tallyTests(report.matrices.map((matrix) => matrix.rows));
+    summary.push({ suite: suite.id, commit: suite.commit, exitCode: result.code, ...tally, cases });
+    if (cases.passing < suite.cases) {
+      console.error(`${suite.id} ran ${cases.passing} passing cases, expected at least ${suite.cases}`);
+      failed = true;
+    }
+    if (result.code !== 0 || tally.failing > 0 || tally.pending > 0) failed = true;
   }
   await writeFile(join(reportRoot, "summary.json"), `${JSON.stringify({ base, eddsaDid: started.eddsaDid, ecdsaDid: started.ecdsaDid, suites: summary }, null, 2)}\n`);
   console.log(JSON.stringify(summary, null, 2));

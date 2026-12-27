@@ -69,6 +69,8 @@ export class BudgetLedger {
     const parent = this.must(parentId);
     if (parent.frozen) throw new ProtocolError("STATE_CONFLICT", "grant is frozen");
     if (!parent.allowRedelegate) throw new ProtocolError("UNAUTHORIZED", "parent forbids redelegation");
+    if (this.grants.has(child.grantId)) throw new ProtocolError("STATE_CONFLICT", "grant exists");
+    if (child.cap < 0n) throw new ProtocolError("SCHEMA_INVALID", "cap");
     if (child.expiry > parent.expiry) throw new ProtocolError("STATE_CONFLICT", "child expiry exceeds the parent");
     if (child.allowRedelegate && !parent.allowRedelegate) throw new ProtocolError("UNAUTHORIZED", "child cannot add redelegation");
     assertSubset(child.tools, parent.tools, "tool");

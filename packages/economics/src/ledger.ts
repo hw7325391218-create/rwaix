@@ -272,12 +272,15 @@ export class NetworkLedger {
   }
 
   setBudget(period: string, cap: bigint): void {
+    parseAmount(cap);
     const current = this.budgets.get(period);
     if (current && cap < current.allocated) throw new ProtocolError("OVERSPEND", "budget cap below already allocated amount");
     this.budgets.set(period, { cap, allocated: current?.allocated ?? 0n });
   }
 
   submitReward(record: Omit<RewardRecord, "state">): RewardRecord {
+    parseAmount(record.amount);
+    if (this.rewards.has(record.claimId)) throw new ProtocolError("DUPLICATE_REWARD", "claim id already exists");
     const key = `${record.serviceId}|${record.provider}|${record.budgetPeriod}`;
     if (this.rewardKeys.has(key)) throw new ProtocolError("DUPLICATE_REWARD", "service, provider, and period already have a claim");
     const budget = this.budgets.get(record.budgetPeriod);
@@ -305,6 +308,7 @@ export class NetworkLedger {
   }
 
   mintNative(amount: bigint): void {
+    parseAmount(amount);
     if (this.circulating + this.lockedOutstanding() + amount > this.cap) {
       throw new ProtocolError("BRIDGE_DOUBLE_SUPPLY", "mint would increase economic supply above the cap");
     }
@@ -312,6 +316,7 @@ export class NetworkLedger {
   }
 
   lockForBridge(lockId: string, amount: bigint): void {
+    parseAmount(amount);
     if (this.locks.has(lockId)) throw new ProtocolError("REPLAY", "lock id already used");
     if (amount > this.circulating) throw new ProtocolError("OVERSPEND", "lock exceeds circulating balance");
     this.circulating -= amount;

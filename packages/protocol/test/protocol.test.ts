@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { p256 } from "@noble/curves/p256.js";
 import { hexToBytes } from "@noble/hashes/utils";
 import {
+  assertIso,
   canonicalStringify,
   digestPrefixed,
   keyFromSeed,
+  RWAIX_ACTION_TYPES,
   schemaDigest,
   signJws,
   signRequest,
   signTypedData,
+  typedDataDigest,
   validateBySchemaId,
   verifyJws,
   ProtocolError,
@@ -52,6 +56,67 @@ test("EIP-712 matches the EIP-712 Mail signature vector", () => {
     signature,
     "0x4355c47d63924e8a72e509b65029052eb6c299d53a04e167c5775fd466751c9d07299936d304c153f6443dfa05f40ff007d72911b6f72307f996231605b915621c",
   );
+});
+
+test("RWAIX Action digest matches the chain 31337 vector in docs/signing-domain.md and Reference.t.sol", () => {
+  const digest = typedDataDigest(
+    { name: "RWAIX", version: "1", chainId: 31337, verifyingContract: "0x0000000000000000000000000000000000000001" },
+    "Action",
+    RWAIX_ACTION_TYPES,
+    {
+      protocolVersion: "rwaix-0.1.0",
+      action: "executeIntent",
+      chainId: 31337,
+      audience: "rwaix:reference",
+      nonce: "nonce-0001",
+      deadline: 1791763200,
+      payloadDigest: `0x${"ab".repeat(32)}`,
+    },
+  );
+  assert.equal(Buffer.from(digest).toString("hex"), "4051484867bb06e748faac44ed73229ff2f6b1c6b736c21d619e0621ca2f8fe0");
+});
+
+test("UTC timestamps reject calendar rollovers and require whole seconds", () => {
+  assertIso("2000-02-29T23:59:59Z");
+  for (const invalid of [
+    "1900-02-29T00:00:00Z",
+    "2026-02-29T00:00:00Z",
+    "2026-04-31T00:00:00Z",
+    "2026-12-31T24:00:00Z",
+    "2026-13-01T00:00:00Z",
+    "2026-01-01T00:00:00.000Z",
+  ]) {
+    assert.throws(() => assertIso(invalid), { name: "ProtocolError", code: "SCHEMA_INVALID" });
+  }
+});
+
+test("malformed JWS headers return protocol errors", () => {
+  const payload = { n: "1" };
+  const [, body, signature] = signJws(keyFromSeed("signer"), payload).split(".");
+  for (const header of ["null", "[]", "false", "{"]) {
+    const encoded = Buffer.from(header).toString("base64url");
+    assert.throws(() => verifyJws(`${encoded}.${body}.${signature}`, payload), { name: "ProtocolError", code: "SIGNATURE_INVALID" });
+  }
+  const wrongDomain = Buffer.from("{}").toString("base64url");
+  assert.throws(() => verifyJws(`${wrongDomain}.${body}.${signature}`, payload), { name: "ProtocolError", code: "SIGNING_DOMAIN_MISMATCH" });
+});
+
+test("JWS requires unpadded base64url and compact 64-byte ES256 signatures", () => {
+  const payload = { n: "1" };
+  const token = signJws(keyFromSeed("signer"), payload);
+  const [header, body, signature] = token.split(".");
+  const raw = Buffer.from(signature, "base64url");
+  assert.equal(raw.length, 64);
+  const der = p256.Signature.fromCompact(raw).toDERRawBytes();
+  for (const invalid of [
+    `${header}=.${body}.${signature}`,
+    `${header}.${body}=.${signature}`,
+    `${token}==`,
+    `${token} `,
+    `${header}.${body}.${Buffer.from(der).toString("base64url")}`,
+  ]) {
+    assert.throws(() => verifyJws(invalid, payload), { name: "ProtocolError", code: "SIGNATURE_INVALID" });
+  }
 });
 
 test("JWS round-trip and schema unknown fields", () => {

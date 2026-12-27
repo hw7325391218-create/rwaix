@@ -19,7 +19,7 @@ def canonical(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int) and not isinstance(value, bool):
-        if value < 0 or value > 2**53 - 1:
+        if abs(value) > 2**53 - 1:
             raise ValueError("canonical integer")
         return str(value)
     if isinstance(value, str):
@@ -27,7 +27,7 @@ def canonical(value: Any) -> str:
     if isinstance(value, list):
         return "[" + ",".join(canonical(item) for item in value) + "]"
     if isinstance(value, dict):
-        keys = sorted(value.keys())
+        keys = sorted(value, key=lambda key: key.encode("utf-16-be"))
         return "{" + ",".join(canonical(key) + ":" + canonical(value[key]) for key in keys) + "}"
     raise ValueError(f"unsupported {type(value)}")
 
@@ -49,6 +49,8 @@ def disclosure_digest(disclosure: str) -> str:
 
 
 def bit_at(raw: bytes, index: int) -> int:
+    if type(index) is not int or not 0 <= index < len(raw) * 8:
+        raise ValueError("status index out of range")
     byte = raw[index // 8]
     mask = 1 << (7 - (index % 8))
     return 1 if byte & mask else 0

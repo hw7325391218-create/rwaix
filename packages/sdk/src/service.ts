@@ -659,7 +659,7 @@ export class ReferenceService {
       const prev = this.idem.get(slot);
       if (prev) {
         if (prev.digest !== digest) throw new ProtocolError("IDEMPOTENCY_CONFLICT");
-        return { ok: true, value: prev.value as T, recordedAt: prev.recordedAt };
+        return { ok: true, value: structuredClone(prev.value) as T, recordedAt: prev.recordedAt };
       }
       if (signed.deadline < this.clock().now()) throw new ProtocolError("EXPIRED");
       const nonceSlot = `${signer}|${action}|${signed.nonce}`;
@@ -667,8 +667,9 @@ export class ReferenceService {
       this.nonces.add(nonceSlot);
       const value = fn(signer, request);
       const recordedAt = this.clock().now();
-      this.idem.set(slot, { digest, value, recordedAt });
-      return { ok: true, value, recordedAt };
+      // The live ledger, the replay snapshot and the caller must not share mutable records.
+      this.idem.set(slot, { digest, value: structuredClone(value), recordedAt });
+      return { ok: true, value: structuredClone(value), recordedAt };
     } catch (error) {
       if (isProtocolError(error)) return { ok: false, error: error.code, message: error.message };
       throw error;

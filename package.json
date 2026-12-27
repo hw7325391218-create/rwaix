@@ -10,16 +10,16 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test --test-concurrency=1 --test-force-exit packages/*/test/*.test.ts",
+    "test": "node --import tsx --test --test-concurrency=1 --test-force-exit packages/*/test/*.test.ts",
     "start": "tsx packages/server/src/main.ts",
-    "conformance": "tsx packages/conformance/src/run.ts",
+    "conformance": "node --import tsx packages/conformance/src/run.ts",
     "acceptance": "tsx packages/acceptance/src/run.ts",
     "demo": "tsx scripts/demo-flow.ts",
     "vectors": "tsx scripts/export-vectors.ts",
     "test:python": "python3 verifiers/python/test_verifier.py",
     "freeze": "tsx scripts/freeze-schemas.ts",
     "test:contracts": "forge test --root contracts",
-    "vc-interop": "tsx packages/vc-api/src/run-suites.ts"
+    "vc-interop": "node --import tsx packages/vc-api/src/run-suites.ts"
   },
   "pnpm": {
     "onlyBuiltDependencies": ["esbuild"],

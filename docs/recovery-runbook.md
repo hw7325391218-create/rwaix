@@ -1,6 +1,6 @@
 # Recovery runbook
 
-This note describes what the reference implementation actually does when something goes wrong. It is not an operations certification, and it does not describe a production custody or incident process. The kernel evaluates in process. Postgres, or embedded PGlite when `DATABASE_URL` is unset, stores a snapshot and a journal before the HTTP handler reports success. Restarting the API reloads that snapshot. It does not restore a revoked credential and it does not move assets. See `docs/operations.md` for the compose stack, health checks, and backups.
+This note describes what the reference implementation actually does when something goes wrong. It is not an operations certification, and it does not describe a production custody or incident process. The kernel evaluates in process. Before reporting a successful scenario run, the API saves the result and a journal entry to Postgres or, when `DATABASE_URL` is unset, embedded PGlite. The conformance suite explicitly saves and reloads a kernel snapshot. Restarting the API does not reload that snapshot, restore a revoked credential, or move assets. See `docs/operations.md` for the compose stack, health checks, and backups.
 
 ## Pause
 
@@ -39,4 +39,4 @@ A policy evaluation with an empty graph is `INDETERMINATE`, not `ALLOW`. No rece
 
 ## 恢复（摘要）
 
-本文件只说明参考实现的实际行为，不是运维认证。状态在内存中，进程退出即丢失。暂停最长 7 天。只有 `Final` 可以确认执行；`Included` 与 `Reorged` 都不能把意图标成已执行，重组保留费用预留。`OUTCOME_UNKNOWN` 继续占用覆盖额度，不能用失败确认把它释放。密钥失陷后应撤销授权并重启；已签发回执在 `validUntil` 或主体被撤销之前仍可核验。证据缺失得到 `INDETERMINATE`。静默不构成对争议的承认。
+本文件只说明参考实现的实际行为，不是运维认证。内核在进程内执行，API 将场景结果和日志写入 Postgres。未设置 `DATABASE_URL` 时使用嵌入式 PGlite。暂停最长 7 天。只有 `Final` 可以确认执行。`Included` 与 `Reorged` 都不能把意图标成已执行，重组保留费用预留。`OUTCOME_UNKNOWN` 继续占用覆盖额度，不能用失败确认把它释放。密钥失陷后应撤销授权并重启。已签发回执在 `validUntil` 或主体被撤销之前仍可核验。证据缺失得到 `INDETERMINATE`。静默不构成对争议的承认。

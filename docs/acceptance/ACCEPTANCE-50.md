@@ -156,7 +156,7 @@ This suite does not reuse, replay, or claim the archived local Node/WebCrypto re
 Path toward the exchange, in order:
 
 1. This repository's issuer and verifier pass the W3C VC Data Model 2.0 suite and the Data Integrity `eddsa-rdfc-2022` and `ecdsa-rdfc-2019` suites in CI. That shows one implementation can issue and verify VC Data Model 2.0 credentials with `did:key`. It is not an exchange with another team.
-2. `docs/interop/rwaix.json` is an implementation manifest in the `w3c/vc-test-suite-implementations` shape, with placeholder endpoints. It is kept in this repository and is not submitted to W3C or sent to other implementers.
+2. [The implementation manifest](../interop/rwaix.json) lists the reference endpoints. [The interop notes](../interop/README.md) describe the upstream proposal and the public test keys.
 3. The remaining step is a second independent team exchanging the NFT, licence, and qualification packs with this implementation. Until that exchange happens, A21 stays `NOT_EVALUATED`.
 
 ## A22 — Fee and rights mismatch is rejected

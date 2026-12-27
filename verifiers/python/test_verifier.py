@@ -14,6 +14,16 @@ VECTORS = ROOT / "verifiers" / "vectors" / "kernel.json"
 
 def main() -> None:
     body = json.loads(VECTORS.read_text())
+    if canonical({"\ue000": 0, "\U00010000": 1}) != '{"\U00010000":1,"\ue000":0}':
+        raise SystemExit("canonical keys are not in UTF-16 order")
+    if canonical(-(2**53 - 1)) != "-9007199254740991":
+        raise SystemExit("canonical negative safe integer")
+    for value in (-(2**53), 2**53):
+        try:
+            canonical(value)
+        except ValueError:
+            continue
+        raise SystemExit("unsafe canonical integer accepted")
     for item in body["canonical"]:
         got = canonical(item["value"])
         if got != item["canonical"]:
@@ -37,6 +47,12 @@ def main() -> None:
     raw = gzip.decompress(bytes.fromhex(body["status"]["gzipHex"]))
     if bit_at(raw, body["status"]["index"]) != body["status"]["bit"]:
         raise SystemExit("status bit")
+    for index in (-1, 0.5, True, len(raw) * 8):
+        try:
+            bit_at(raw, index)
+        except ValueError:
+            continue
+        raise SystemExit("invalid status index accepted")
     print(f"python verifier passed {len(body['policies'])} policy vectors")
 
 

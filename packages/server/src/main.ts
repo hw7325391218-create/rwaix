@@ -1,24 +1,22 @@
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { once } from "node:events";
+import { createServer, type ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildManifest } from "@rwaix/conformance";
 import { didDocument, didKeyFromSigner, didWeb } from "@rwaix/identity";
 import { ChainIndexer, JsonRpcChain } from "@rwaix/indexer";
 import { creationCode, redactRpc, resolveNetwork, verifyDeployment, type NetworkConfig } from "@rwaix/network";
-import { openDatabase, saveDocument, type Sql } from "@rwaix/persistence";
+import { journalLength, openDatabase, saveDocument } from "@rwaix/persistence";
 import { keyFromSeed } from "@rwaix/protocol";
 import { PROFILE_IDS, runCrossScenario, runProfile } from "@rwaix/scenarios";
-import { handleVcApi } from "@rwaix/vc-api";
+import { handleVcApi, readRequestBody, VcApiError } from "@rwaix/vc-api";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "../web");
 const issuer = keyFromSeed("server-issuer");
 const issuerDid = didWeb(process.env.DID_AUTHORITY ?? "127.0.0.1:8787");
 const document = didDocument(issuerDid, issuer.publicKey);
-let sql: Sql | undefined;
-let conformance: unknown;
-let journal = 0;
-let chainHead = "not-configured";
 
 const types: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -34,6 +32,9 @@ function send(response: ServerResponse, status: number, body: unknown, contentTy
   response.writeHead(status, {
     "content-type": contentType,
     "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "content-security-policy": "script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
     "x-rwaix-mode": mode,
   });
   response.end(payload);
@@ -60,8 +61,8 @@ function initCode(contractName: string, admin: string): string {
     RwaixToken: "RwaixToken.sol/RwaixToken.json",
     RwaixDcnft: "RwaixDcnft.sol/RwaixDcnft.json",
   };
+  if (!Object.hasOwn(files, contractName)) throw new Error("unknown contract");
   const relative = files[contractName];
-  if (!relative) throw new Error("unknown contract");
   const file = join(root, "../../../contracts/out", relative);
   const artifact = JSON.parse(readFileSync(file, "utf8")) as { bytecode?: { object?: string } };
   const bytecode = artifact.bytecode?.object;
@@ -69,21 +70,23 @@ function initCode(contractName: string, admin: string): string {
   return creationCode(bytecode, admin);
 }
 
-async function readBody(request: IncomingMessage): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) chunks.push(Buffer.from(chunk));
-  return Buffer.concat(chunks).toString("utf8");
-}
-
 export async function start(options?: { host?: string; port?: number; databaseUrl?: string; dataDir?: string }) {
   const host = options?.host ?? process.env.BIND_HOST ?? "127.0.0.1";
   const port = options?.port ?? Number(process.env.PORT ?? 8787);
   const network = resolveNetwork(process.env);
   const mode = network.mainnet ? "mainnet-opt-in" : "paper-test-only";
-  sql = await openDatabase({ databaseUrl: options?.databaseUrl ?? process.env.DATABASE_URL, dataDir: options?.dataDir ?? process.env.DATA_DIR ?? join(process.cwd(), "data/pglite") });
-  const server = createServer(async (request, response) => {
+  const databaseUrl = options?.databaseUrl ?? process.env.DATABASE_URL;
+  const sql = await openDatabase({ databaseUrl, dataDir: options?.dataDir ?? process.env.DATA_DIR ?? join(process.cwd(), "data/pglite") });
+  let journal = 0;
+  let chainHead = "not-configured";
+  let conformance: ReturnType<typeof buildManifest> | undefined;
+  const server = createServer({ headersTimeout: 15_000, requestTimeout: 60_000 }, async (request, response) => {
     try {
-      const url = new URL(request.url ?? "/", `http://${host}:${port}`);
+      const url = URL.parse(request.url ?? "/", "http://127.0.0.1");
+      if (!url) {
+        send(response, 400, { error: "BAD_REQUEST" }, undefined, mode);
+        return;
+      }
       if (url.pathname === "/health") {
         send(response, 200, {
           ok: true,
@@ -91,7 +94,7 @@ export async function start(options?: { host?: string; port?: number; databaseUr
           issuerDid,
           network: network.name,
           chainId: network.chainId,
-          storage: process.env.DATABASE_URL ? "postgres" : "pglite",
+          storage: databaseUrl ? "postgres" : "pglite",
           journal,
           chainHead,
         }, "application/json; charset=utf-8", mode);
@@ -102,7 +105,7 @@ export async function start(options?: { host?: string; port?: number; databaseUr
         return;
       }
       if (url.pathname === "/api/network/confirm" && request.method === "POST") {
-        const raw = await readBody(request);
+        const raw = await readRequestBody(request);
         let confirmation = "";
         try {
           confirmation = String((JSON.parse(raw) as { confirmation?: unknown }).confirmation ?? "");
@@ -134,8 +137,8 @@ export async function start(options?: { host?: string; port?: number; databaseUr
         const admin = url.searchParams.get("admin") ?? "";
         try {
           send(response, 200, { contract: contractName, initCode: initCode(contractName, admin), signsOnBehalf: false }, "application/json; charset=utf-8", mode);
-        } catch (error) {
-          send(response, 503, { error: "BYTECODE_UNAVAILABLE", message: error instanceof Error ? error.message : "bytecode unavailable" }, "application/json; charset=utf-8", mode);
+        } catch {
+          send(response, 503, { error: "BYTECODE_UNAVAILABLE", message: "bytecode unavailable" }, "application/json; charset=utf-8", mode);
         }
         return;
       }
@@ -156,20 +159,21 @@ export async function start(options?: { host?: string; port?: number; databaseUr
         return;
       }
       if (url.pathname === "/api/conformance" && request.method === "GET") {
-        conformance ??= await buildManifest({ includeForge: false });
-        send(response, 200, conformance, "application/json; charset=utf-8", mode);
+        conformance ??= buildManifest({ includeForge: false }).catch((error) => {
+          conformance = undefined;
+          throw error;
+        });
+        send(response, 200, await conformance, "application/json; charset=utf-8", mode);
         return;
       }
       const run = url.pathname.match(/^\/api\/scenarios\/([a-z0-9-]+)\/run$/);
       if (run && request.method === "POST") {
-        await readBody(request);
+        await readRequestBody(request);
         const id = run[1];
         if (id === "cross") {
           const result = runCrossScenario();
-          if (sql) {
-            journal += 1;
-            await saveDocument(sql, "scenario", "cross", result, new Date().toISOString().slice(0, 19) + "Z", "scenario");
-          }
+          await saveDocument(sql, "scenario", "cross", result, new Date().toISOString().slice(0, 19) + "Z", "scenario");
+          journal += 1;
           send(response, result.ok ? 200 : 422, result, "application/json; charset=utf-8", mode);
           return;
         }
@@ -178,10 +182,8 @@ export async function start(options?: { host?: string; port?: number; databaseUr
           return;
         }
         const report = runProfile(id as (typeof PROFILE_IDS)[number]);
-        if (sql) {
-          journal += 1;
-          await saveDocument(sql, "scenario", id, report, new Date().toISOString().slice(0, 19) + "Z", "scenario");
-        }
+        await saveDocument(sql, "scenario", id, report, new Date().toISOString().slice(0, 19) + "Z", "scenario");
+        journal += 1;
         send(response, 200, report, "application/json; charset=utf-8", mode);
         return;
       }
@@ -193,7 +195,7 @@ export async function start(options?: { host?: string; port?: number; databaseUr
       }
       let body: Buffer;
       try {
-        body = readFileSync(file);
+        body = await readFile(file);
       } catch {
         send(response, 404, { error: "NOT_FOUND" }, "application/json; charset=utf-8", mode);
         return;
@@ -201,11 +203,25 @@ export async function start(options?: { host?: string; port?: number; databaseUr
       const ext = file.slice(file.lastIndexOf("."));
       send(response, 200, body, types[ext] ?? "application/octet-stream", mode);
     } catch (error) {
-      send(response, 500, { error: "SERVER", message: error instanceof Error ? error.message : String(error) }, "application/json; charset=utf-8", mode);
+      if (error instanceof VcApiError && error.status === 413) {
+        response.setHeader("connection", "close");
+        send(response, 413, { error: "BODY_TOO_LARGE" }, undefined, mode);
+        return;
+      }
+      send(response, 500, { error: "SERVER", message: "request failed" }, "application/json; charset=utf-8", mode);
     }
   });
+  try {
+    journal = await journalLength(sql);
+    server.listen(port, host);
+    await once(server, "listening");
+  } catch (error) {
+    await sql.close();
+    throw error;
+  }
   const chainRpc = network.rpcUrl;
-  if (sql && chainRpc) {
+  let timer: NodeJS.Timeout | undefined;
+  if (chainRpc) {
     const chain = new JsonRpcChain(chainRpc);
     const indexer = new ChainIndexer(sql, chain, String(network.chainId), network.finalityDepth);
     const follow = async () => {
@@ -218,17 +234,21 @@ export async function start(options?: { host?: string; port?: number; databaseUr
         await indexer.poll();
         const latest = await chain.latest();
         chainHead = latest ? `${latest.number}:${latest.hash}` : "empty";
-      } catch (error) {
-        chainHead = error instanceof Error ? error.message : "chain-error";
+      } catch {
+        chainHead = "chain-error";
+      } finally {
+        if (server.listening) timer = setTimeout(() => void follow(), 4000).unref();
       }
     };
     void follow();
-    setInterval(() => void follow(), 4000).unref();
   }
-  await new Promise<void>((resolveListen) => server.listen(port, host, () => resolveListen()));
+  const closed = new Promise<void>((resolveClosed) => server.once("close", () => {
+    clearTimeout(timer);
+    void sql.close().catch(() => console.error("Database close failed")).finally(resolveClosed);
+  }));
   const address = server.address();
   const bound = typeof address === "object" && address ? address.port : port;
-  return { server, host, port: bound, issuerDid };
+  return { server, host, port: bound, issuerDid, closed };
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

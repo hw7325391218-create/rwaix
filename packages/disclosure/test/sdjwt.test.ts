@@ -15,3 +15,12 @@ test("SD-JWT discloses only the presented claims", () => {
   assert.equal("birthYear" in verified.claims, false);
   assert.throws(() => verifySelectiveDisclosure(`${issued.issuerJws}~${issued.disclosures.birthYear}~not-a-disclosure~`));
 });
+
+test("SD-JWT can withhold every claim with a single trailing separator", () => {
+  const key = keyFromSeed("sd-issuer");
+  const { issuerJws } = issueSelectiveDisclosure(key, { birthYear: "1990" }, { birthYear: "salt-birth-year-0001" });
+  const presentation = presentSelectiveDisclosure(issuerJws, []);
+  assert.equal(presentation, `${issuerJws}~`);
+  assert.deepEqual(verifySelectiveDisclosure(presentation), { issuer: key.publicRef, claims: {} });
+  assert.throws(() => verifySelectiveDisclosure(`${issuerJws}~~`));
+});

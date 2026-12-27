@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { issueWithSuite, verifyCredentialDocument, verifyPresentationDocument } from "./credentials.js";
 import { loadIssuers } from "./keys.js";
@@ -12,16 +13,42 @@ export interface VcApiServer {
 }
 
 function send(response: ServerResponse, status: number, body: unknown): void {
-  response.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-  response.end(JSON.stringify(body));
+  const payload = JSON.stringify(body);
+  response.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+  });
+  response.end(payload);
+}
+
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+
+export async function readRequestBody(request: IncomingMessage): Promise<string> {
+  function tooLarge(): never {
+    request.resume();
+    throw new VcApiError(413, "request body is too large");
+  }
+  if (Number(request.headers["content-length"]) > MAX_BODY_BYTES) tooLarge();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  // Keep the socket open long enough to send the error on a chunked overflow.
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) tooLarge();
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, size).toString("utf8");
 }
 
 async function readJson(request: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) chunks.push(Buffer.from(chunk));
-  const text = Buffer.concat(chunks).toString("utf8");
+  const text = await readRequestBody(request);
   if (text.length === 0) return {};
-  return JSON.parse(text) as unknown;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new VcApiError(400, "invalid JSON");
+  }
 }
 
 export function vcApiPath(pathname: string): string | undefined {
@@ -36,7 +63,11 @@ export function vcApiPath(pathname: string): string | undefined {
 }
 
 export async function handleVcApi(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
-  const url = new URL(request.url ?? "/", "http://127.0.0.1");
+  const url = URL.parse(request.url ?? "/", "http://127.0.0.1");
+  if (!url) {
+    send(response, 400, { verified: false, errors: ["invalid URL"] });
+    return true;
+  }
   const path = vcApiPath(url.pathname);
   if (!path) return false;
   if (request.method !== "POST") {
@@ -65,8 +96,9 @@ export async function handleVcApi(request: IncomingMessage, response: ServerResp
     }
     send(response, 404, { verified: false, errors: ["not found"] });
   } catch (error) {
-    const status = error instanceof VcApiError ? error.status : error instanceof SyntaxError ? 400 : 400;
-    const message = error instanceof Error ? error.message : "request failed";
+    const status = error instanceof VcApiError ? error.status : 400;
+    if (status === 413) response.setHeader("connection", "close");
+    const message = error instanceof VcApiError ? error.message : "request failed";
     send(response, status, { verified: false, errors: [message] });
   }
   return true;
@@ -76,12 +108,13 @@ export async function startVcApi(options?: { host?: string; port?: number }): Pr
   const host = options?.host ?? "127.0.0.1";
   const port = options?.port ?? Number(process.env.VC_API_PORT ?? 0);
   const issuers = await loadIssuers();
-  const server = createServer((request, response) => {
+  const server = createServer({ headersTimeout: 15_000, requestTimeout: 60_000 }, (request, response) => {
     void handleVcApi(request, response).then((handled) => {
       if (!handled) send(response, 404, { verified: false, errors: ["not found"] });
     });
   });
-  await new Promise<void>((resolve) => server.listen(port, host, () => resolve()));
+  server.listen(port, host);
+  await once(server, "listening");
   const address = server.address();
   const bound = typeof address === "object" && address ? address.port : port;
   return { server, host, port: bound, eddsaDid: issuers.eddsa.did, ecdsaDid: issuers.ecdsa.did };

@@ -5,8 +5,8 @@
 # POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, and DID_AUTHORITY come from
 # the shell or a .env file in the working directory. Defaults keep the local
 # stack on rwaix/rwaix and did:web:127.0.0.1%3A8787.
-# The password is interpolated into DATABASE_URL. Use a URL-safe value
-# (no @, :, /, or spaces) or percent-encode it in both places.
+# Compose uses the same value for Postgres and DATABASE_URL. Use only
+# URL-unreserved characters (letters, digits, -, ., _, ~) without percent encoding.
 services:
   postgres:
     image: postgres:16-alpine
@@ -18,7 +18,7 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rwaix} -d ${POSTGRES_DB:-rwaix}"]
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER:-rwaix}", "-d", "${POSTGRES_DB:-rwaix}"]
       interval: 5s
       timeout: 3s
       retries: 20

@@ -4,6 +4,8 @@ import { ProtocolError, signJws, verifyJws, type P256Key } from "@rwaix/protocol
 /** W3C Bitstring Status List minimum length: 16KB, for herd privacy. */
 export const STATUS_LIST_BYTES = 16384;
 export const STATUS_LIST_BITS = STATUS_LIST_BYTES * 8;
+// Local memory budget, independent of the W3C minimum.
+const MAX_LIST_BYTES = 16 * 1024 * 1024;
 
 export type StatusPurpose = "revocation" | "suspension";
 
@@ -23,9 +25,15 @@ export interface StatusListCredential {
   };
 }
 
+function assertBitIndex(bytes: Uint8Array, index: number): void {
+  if (!Number.isSafeInteger(index) || index < 0 || index >= bytes.length * 8) {
+    throw new ProtocolError("SCHEMA_INVALID", "status index out of range");
+  }
+}
+
 /** Index 0 is the left-most bit of the first byte (W3C bitstring encoding). */
 export function setBit(bytes: Uint8Array, index: number, on: boolean): void {
-  if (index < 0 || index >= bytes.length * 8) throw new ProtocolError("SCHEMA_INVALID", "status index out of range");
+  assertBitIndex(bytes, index);
   const byteIndex = Math.floor(index / 8);
   const mask = 1 << (7 - (index % 8));
   const current = bytes[byteIndex] ?? 0;
@@ -33,7 +41,7 @@ export function setBit(bytes: Uint8Array, index: number, on: boolean): void {
 }
 
 export function getBit(bytes: Uint8Array, index: number): number {
-  if (index < 0 || index >= bytes.length * 8) throw new ProtocolError("SCHEMA_INVALID", "status index out of range");
+  assertBitIndex(bytes, index);
   const byteIndex = Math.floor(index / 8);
   const mask = 1 << (7 - (index % 8));
   return ((bytes[byteIndex] ?? 0) & mask) === 0 ? 0 : 1;
@@ -45,16 +53,19 @@ export function emptyBitstring(): Uint8Array {
 
 export function encodeBitstring(bytes: Uint8Array): string {
   if (bytes.length * 8 < STATUS_LIST_BITS) throw new ProtocolError("SCHEMA_INVALID", "bitstring shorter than 16KB");
+  if (bytes.length > MAX_LIST_BYTES) throw new ProtocolError("SCHEMA_INVALID", "bitstring exceeds 16 MiB");
   return `u${gzipSync(bytes).toString("base64url")}`;
 }
 
 export function decodeBitstring(encoded: string): Uint8Array {
-  if (!encoded.startsWith("u")) throw new ProtocolError("SCHEMA_INVALID", "encodedList must be multibase base64url");
+  if (encoded.length > MAX_LIST_BYTES * 2 || !/^u[A-Za-z0-9_-]+$/.test(encoded)) {
+    throw new ProtocolError("SCHEMA_INVALID", "invalid or oversized multibase base64url encodedList");
+  }
   let raw: Buffer;
   try {
-    raw = gunzipSync(Buffer.from(encoded.slice(1), "base64url"));
+    raw = gunzipSync(Buffer.from(encoded.slice(1), "base64url"), { maxOutputLength: MAX_LIST_BYTES });
   } catch {
-    throw new ProtocolError("SCHEMA_INVALID", "encodedList is not gzip");
+    throw new ProtocolError("SCHEMA_INVALID", "encodedList is invalid gzip or exceeds 16 MiB");
   }
   if (raw.length * 8 < STATUS_LIST_BITS) throw new ProtocolError("SCHEMA_INVALID", "decoded bitstring shorter than 16KB");
   return new Uint8Array(raw);
