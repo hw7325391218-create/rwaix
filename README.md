@@ -101,7 +101,7 @@ Foundry is required for the chain-id and issuance items. Install `forge-std` fir
 
 ## W3C VC interop and test-key notice
 
-`pnpm vc-interop` runs the pinned W3C VC test suites against the local VC-API: 118/87/102 passing, 0 failing. See [`docs/interop/README.md`](docs/interop/README.md).
+`pnpm vc-interop` runs the pinned W3C VC test suites against the local VC-API. The baseline has 118/87/102 passing report entries covering 59/44/51 cases, with zero failures. See [how the reporter counts cases](docs/interop/README.md).
 
 > **Warning:** the VC-API issuer keys, including the public endpoint at `https://www.rwaix.io/vc-api/`, are public test keys derived from fixed seeds in the source. Signatures from them carry no identity trust. Set `RWAIX_VC_EDDSA_SEED_HEX` and `RWAIX_VC_ECDSA_KEY_HEX` to use your own keys.
 
@@ -110,7 +110,7 @@ GitHub Actions runs `pnpm acceptance` on push and on pull request and uploads th
 Contracts (Foundry 1.x, Solidity 0.8.26). `contracts/lib` is gitignored:
 
 ```bash
-forge install foundry-rs/forge-std@v1.17.0
+(cd contracts && forge install foundry-rs/forge-std@v1.17.0)
 forge test --root contracts
 ```
 

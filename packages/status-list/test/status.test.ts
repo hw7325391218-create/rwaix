@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { ProtocolError, keyFromSeed } from "@rwaix/protocol";
 import { decodeBitstring, emptyBitstring, encodeBitstring, getBit, issueStatusList, setBit, verifyStatusList, writeStatus } from "../src/index.js";
 
@@ -15,6 +16,28 @@ test("spec example is a 16KB zero bitstring and index 0 is the left-most bit", (
   assert.equal(local[0], 0b10000000);
   setBit(local, 9, true);
   assert.equal(getBit(local, 9), 1);
+});
+
+test("status indexes must be integers within the bitstring", () => {
+  const bytes = new Uint8Array(1);
+  const invalid = (error: unknown) => error instanceof ProtocolError && error.code === "SCHEMA_INVALID";
+  for (const index of [-1, 0.5, NaN, Infinity, 8]) {
+    assert.throws(() => getBit(bytes, index), invalid);
+    assert.throws(() => setBit(bytes, index, true), invalid);
+  }
+  assert.equal(bytes[0], 0);
+  setBit(bytes, 7, true);
+  assert.equal(getBit(bytes, 7), 1);
+});
+
+test("status-list decoding limits expansion while allowing larger than minimum lists", () => {
+  const bytes = new Uint8Array(32768);
+  assert.deepEqual(decodeBitstring(encodeBitstring(bytes)), bytes);
+  assert.throws(() => decodeBitstring(SPEC_EXAMPLE + "!"), /base64url/);
+  const excessive = new Uint8Array(16 * 1024 * 1024 + 1);
+  assert.throws(() => encodeBitstring(excessive), /exceeds/);
+  const compressed = gzipSync(excessive).toString("base64url");
+  assert.throws(() => decodeBitstring(`u${compressed}`), /exceeds/);
 });
 
 test("revocation is irreversible and suspension can clear", () => {

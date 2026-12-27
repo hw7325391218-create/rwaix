@@ -52,7 +52,7 @@ export function issueSelectiveDisclosure(
 }
 
 export function presentSelectiveDisclosure(issuerJws: string, disclosures: string[]): string {
-  return `${issuerJws}~${disclosures.join("~")}~`;
+  return [issuerJws, ...disclosures, ""].join("~");
 }
 
 export function verifySelectiveDisclosure(presentation: string): { issuer: string; claims: Record<string, string> } {

@@ -67,13 +67,14 @@ export async function openDatabase(options?: { databaseUrl?: string; dataDir?: s
 
 export async function saveDocument(sql: Sql, collection: string, docId: string, body: unknown, recordedAt: string, action: string): Promise<void> {
   await sql.query(
-    `INSERT INTO documents (collection, doc_id, body) VALUES ($1, $2, $3::jsonb)
-     ON CONFLICT (collection, doc_id) DO UPDATE SET body = EXCLUDED.body`,
-    [collection, docId, JSON.stringify(body)],
-  );
-  await sql.query(
-    `INSERT INTO journal (recorded_at, action, doc_id, body) VALUES ($1, $2, $3, $4::jsonb)`,
-    [recordedAt, action, docId, JSON.stringify(body)],
+    `WITH saved AS (
+       INSERT INTO documents (collection, doc_id, body) VALUES ($1, $2, $3::jsonb)
+       ON CONFLICT (collection, doc_id) DO UPDATE SET body = EXCLUDED.body
+       RETURNING doc_id, body
+     )
+     INSERT INTO journal (recorded_at, action, doc_id, body)
+     SELECT $4, $5, doc_id, body FROM saved`,
+    [collection, docId, JSON.stringify(body), recordedAt, action],
   );
 }
 

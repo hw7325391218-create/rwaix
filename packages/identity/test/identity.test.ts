@@ -66,3 +66,27 @@ test("recovery rotates the controller after delay and does not restore credentia
   frozen.removeGuardian("acct-2", "g1", "controller");
   assert.equal(frozen.view("acct-2").guardians.includes("g1"), false);
 });
+
+test("recovery rejects invalid thresholds and delays", () => {
+  const recovery = new AccountRecovery(new ManualClock("2026-10-11T00:00:00Z"));
+  const policy = { accountId: "acct", controller: "owner", guardians: ["g1", "g2"], threshold: 1, delaySeconds: 0 };
+  const invalid = (error: unknown) => error instanceof ProtocolError && error.code === "SCHEMA_INVALID";
+  for (const threshold of [0, 1.5, 3, NaN, Infinity]) {
+    assert.throws(() => recovery.register({ ...policy, threshold }), invalid);
+  }
+  for (const delaySeconds of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => recovery.register({ ...policy, delaySeconds }), invalid);
+  }
+  const farFuture = new AccountRecovery(new ManualClock("9999-12-31T23:59:59Z"));
+  farFuture.register({ ...policy, delaySeconds: 1 });
+  assert.throws(() => farFuture.propose("pending", "acct", "replacement", "g1"), invalid);
+});
+
+test("removing the last guardian cannot authorize a pending recovery", () => {
+  const recovery = new AccountRecovery(new ManualClock("2026-10-11T00:00:00Z"));
+  recovery.register({ accountId: "acct", controller: "owner", guardians: ["g1"], threshold: 1, delaySeconds: 0 });
+  recovery.propose("pending", "acct", "replacement", "g1");
+  recovery.removeGuardian("acct", "g1", "owner");
+  assert.throws(() => recovery.execute("pending"), (error: unknown) => error instanceof ProtocolError && error.code === "UNAUTHORIZED");
+  assert.equal(recovery.view("acct").controller, "owner");
+});

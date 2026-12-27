@@ -29,3 +29,25 @@ test("child grants only narrow and unknown outcomes keep the reservation", () =>
   book.confirm("op-1");
   assert.equal(book.used("child"), 30n);
 });
+
+test("invalid delegations leave the parent budget and existing grants untouched", () => {
+  const book = new BudgetLedger();
+  const parent = book.open({
+    grantId: "parent", controller: "org", agent: "agent-1", tools: ["render"], payees: ["provider"],
+    assets: ["USD_TEST"], cap: 100n, expiry: "2026-12-01T00:00:00Z", allowRedelegate: true,
+  });
+  const child = {
+    grantId: "child", agent: "agent-2", tools: ["render"], payees: ["provider"], assets: ["USD_TEST"],
+    cap: 40n, expiry: "2026-11-01T00:00:00Z", allowRedelegate: false,
+  };
+  assert.throws(() => book.delegate(parent.grantId, { ...child, cap: -1n }),
+    (error: unknown) => error instanceof ProtocolError && error.code === "SCHEMA_INVALID");
+  assert.equal(book.used(parent.grantId), 0n);
+  const original = book.delegate(parent.grantId, child);
+  for (const grantId of [child.grantId, parent.grantId]) {
+    assert.throws(() => book.delegate(parent.grantId, { ...child, grantId, agent: "agent-3" }),
+      (error: unknown) => error instanceof ProtocolError && error.code === "STATE_CONFLICT");
+  }
+  assert.deepEqual(book.view(child.grantId), original);
+  assert.equal(book.used(parent.grantId), 40n);
+});

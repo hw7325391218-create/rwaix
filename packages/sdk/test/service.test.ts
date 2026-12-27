@@ -83,6 +83,27 @@ test("a signer who holds neither token can register and read", () => {
   if (!conflict.ok) assert.equal(conflict.error, "IDEMPOTENCY_CONFLICT");
 });
 
+test("registration retries return the original snapshot after publication and caller edits", () => {
+  const local = new ReferenceService({ clock, verifier });
+  const signed = call(provider, "registerObject", baseRequest("rwaix.request.registerObject.v1", "idem-retry", {
+    objectId: "obj-retry", objectType: "SUBJECT", controller: provider.publicRef,
+    lifecyclePolicy: "NON_TRANSFERABLE", metadataDigest: meta,
+  }));
+  const first = local.registerObject(signed);
+  assert.ok(first.ok);
+  const original = structuredClone(first);
+  first.value.controller = stranger.publicRef;
+  const published = local.publishVersion(call(provider, "publishVersion", baseRequest("rwaix.request.publishVersion.v1", "idem-publish", {
+    objectId: "obj-retry", bindingVersion: "1", contentDigest: content, metadataDigest: meta,
+  })));
+  assert.ok(published.ok);
+  const retry = local.registerObject(signed);
+  assert.deepEqual(retry, original);
+  assert.ok(retry.ok);
+  retry.value.bindingVersion = "42";
+  assert.deepEqual(local.registerObject(signed), original);
+});
+
 test("versions are immutable and terminal lifecycle does not revive", () => {
   assert.equal(service.registerObject(call(provider, "registerObject", baseRequest("rwaix.request.registerObject.v1", "idem-svc", {
     objectId: "svc-1",

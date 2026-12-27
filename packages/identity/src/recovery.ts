@@ -33,8 +33,11 @@ export class AccountRecovery {
   constructor(private readonly clock: Clock) {}
 
   register(policy: Omit<RecoveryPolicy, "controllerVersion">): RecoveryPolicy {
-    if (policy.threshold < 1 || policy.threshold > policy.guardians.length) {
+    if (!Number.isSafeInteger(policy.threshold) || policy.threshold < 1 || policy.threshold > policy.guardians.length) {
       throw new ProtocolError("SCHEMA_INVALID", "recovery threshold");
+    }
+    if (!Number.isSafeInteger(policy.delaySeconds) || policy.delaySeconds < 0) {
+      throw new ProtocolError("SCHEMA_INVALID", "recovery delay");
     }
     if (new Set(policy.guardians).size !== policy.guardians.length) throw new ProtocolError("SCHEMA_INVALID", "duplicate guardian");
     const stored: RecoveryPolicy = { ...policy, guardians: [...policy.guardians], controllerVersion: 1 };
@@ -92,7 +95,8 @@ export class AccountRecovery {
     const policy = this.must(accountId);
     if (controller !== policy.controller) throw new ProtocolError("UNAUTHORIZED", "only the controller removes a guardian");
     policy.guardians = policy.guardians.filter((item) => item !== guardian);
-    if (policy.threshold > policy.guardians.length) policy.threshold = policy.guardians.length;
+    // With no guardians, recovery must remain impossible even for pending requests.
+    if (policy.threshold > policy.guardians.length) policy.threshold = Math.max(1, policy.guardians.length);
     for (const request of this.requests.values()) {
       if (request.accountId === accountId && request.status === "PENDING") {
         request.approvals = request.approvals.filter((item) => item !== guardian);
@@ -140,5 +144,9 @@ export class AccountRecovery {
 }
 
 function addSeconds(iso: string, seconds: number): string {
-  return new Date(Date.parse(iso) + seconds * 1000).toISOString().slice(0, 19) + "Z";
+  const when = new Date(Date.parse(iso) + seconds * 1000);
+  if (!Number.isFinite(when.getTime()) || when.getUTCFullYear() > 9999) {
+    throw new ProtocolError("SCHEMA_INVALID", "recovery date exceeds the timestamp range");
+  }
+  return when.toISOString().slice(0, 19) + "Z";
 }

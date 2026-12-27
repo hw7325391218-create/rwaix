@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
+import { mkdtemp, rm } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -553,7 +553,7 @@ export const CHECKS: Check[] = [
     name: "Two independent teams exchange NFT, licence, and qualification packs",
     clause: "§5.3 and §22: two independent implementation teams exchange the same trades",
     run: () => {
-      throw new NotEvaluated("This repository is one implementation. The W3C VC-API suites exercise that one issuer and verifier; they are not two independent teams exchanging NFT, licence, and qualification packs. docs/interop/rwaix.json is a local manifest with placeholder endpoints and is not a submission. The §5.3 interop release criterion stays NOT_EVALUATED until a second team completes that exchange.");
+      throw new NotEvaluated("The W3C VC-API suites exercise one issuer and verifier. docs/interop/rwaix.json lists the reference endpoints. The §5.3 criterion stays NOT_EVALUATED until a second independent team exchanges NFT, licence, and qualification packs.");
     },
   },
   {
@@ -1167,18 +1167,20 @@ function findChrome(): string | undefined {
 
 async function browserOverflow(): Promise<string> {
   const chrome = findChrome();
-  const puppeteer = loadPuppeteer();
+  const puppeteer = await import("puppeteer-core").catch(() => undefined);
   if (!chrome || !puppeteer) {
     throw new NotEvaluated(`Chrome or puppeteer-core is not available in this environment (chrome=${chrome ?? "missing"}, puppeteer-core=${puppeteer ? "loaded" : "missing"}), so the 320 and 736 layout check was not run. This is not the archived browser record.`);
   }
-  const dataDir = join(tmpdir(), `rwaix-acceptance-${process.pid}`);
-  const started = await start({ host: "127.0.0.1", port: 0, databaseUrl: "", dataDir });
-  const browser = await puppeteer.launch({
-    executablePath: chrome,
-    headless: true,
-    args: ["--no-sandbox", "--disable-dev-shm-usage"],
-  });
+  const dataDir = await mkdtemp(join(tmpdir(), "rwaix-acceptance-"));
+  let started: Awaited<ReturnType<typeof start>> | undefined;
+  let browser: import("puppeteer-core").Browser | undefined;
   try {
+    started = await start({ host: "127.0.0.1", port: 0, databaseUrl: "", dataDir });
+    browser = await puppeteer.launch({
+      executablePath: chrome,
+      headless: true,
+      args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    });
     const page = await browser.newPage();
     const measurements: string[] = [];
     for (const lang of ["zh", "en"] as const) {
@@ -1201,31 +1203,12 @@ async function browserOverflow(): Promise<string> {
     if (!heading) fail("disclosure heading missing after the language toggle");
     return `${measurements.join(" ")}; disclosure heading present. This run is not the archived browser record.`;
   } finally {
-    await browser.close();
-    started.server.close();
-  }
-}
-
-function loadPuppeteer(): { launch: (options: Record<string, unknown>) => Promise<{ newPage: () => Promise<BrowserPage>; close: () => Promise<void> }> } | undefined {
-  const specs = [
-    join(dirname(fileURLToPath(import.meta.url)), "../package.json"),
-    "/tmp/puppeteer/package.json",
-  ];
-  for (const spec of specs) {
-    if (!existsSync(spec)) continue;
     try {
-      return createRequire(spec)("puppeteer-core") as { launch: (options: Record<string, unknown>) => Promise<{ newPage: () => Promise<BrowserPage>; close: () => Promise<void> }> };
-    } catch {
-      continue;
+      await browser?.close();
+    } finally {
+      started?.server.close();
+      await started?.closed;
+      await rm(dataDir, { recursive: true, force: true });
     }
   }
-  return undefined;
-}
-
-interface BrowserPage {
-  setViewport: (viewport: { width: number; height: number }) => Promise<void>;
-  goto: (url: string, options: { waitUntil: string; timeout: number }) => Promise<unknown>;
-  waitForFunction: (fn: () => boolean, options: { timeout: number }) => Promise<unknown>;
-  click: (selector: string) => Promise<void>;
-  evaluate: <T>(fn: () => T) => Promise<T>;
 }

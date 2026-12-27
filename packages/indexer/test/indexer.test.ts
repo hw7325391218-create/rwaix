@@ -35,3 +35,16 @@ test("json-rpc chain reads a local block payload", async () => {
   assert.equal(latest?.number, 2);
   assert.equal(latest?.hash, "0xbbb");
 });
+
+test("RPC failures do not reflect response contents and requests have a deadline", async () => {
+  for (const response of [new Response("invalid json"), Response.json({ error: { message: "upstream detail" } }),
+    Response.json({ result: "0x7a69" }, { status: 503 })]) {
+    let signal: AbortSignal | null | undefined;
+    const chain = new JsonRpcChain("http://127.0.0.1:9", async (_, options) => {
+      signal = options?.signal;
+      return response;
+    });
+    await assert.rejects(chain.chainId(), { message: "RPC failed: eth_chainId" });
+    assert.ok(signal);
+  }
+});

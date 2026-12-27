@@ -77,6 +77,12 @@ test("range proof verifies and is required again at verifyReceipt", async () => 
     receipt: issued.value.receipt, receiptProof: issued.value.proof, zkProof: proof,
   };
   const gate = new ReferenceService({ verifier, clock: { now: () => "2026-10-11T00:00:00Z" } });
+  for (const zkProof of [null, moved]) {
+    const mismatch = signRequest(owner, "verifyReceipt", { ...verifyBody, zkProof }, {
+      nonce: "zk-nonce-mismatch", deadline: "2027-01-01T00:00:00Z",
+    });
+    await assert.rejects(verifyReceiptWithProof(gate, mismatch, proof), /signed zkProof does not match/);
+  }
   const blocked = gate.verifyReceipt(signRequest(owner, "verifyReceipt", verifyBody, { nonce: "zk-nonce-0006", deadline: "2027-01-01T00:00:00Z" }));
   assert.equal(blocked.ok, false);
   if (!blocked.ok) assert.equal(blocked.error, "SIGNATURE_INVALID");

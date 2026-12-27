@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Render deploy/docker-compose.yml and require each Anvil command to stay one argument.
+# Check Anvil command grouping and Postgres health check arguments after Compose renders them.
 # The Foundry image entrypoint is `sh -c`, which executes only its next argument.
 # Compose shell-splits a YAML string, so `command: "anvil --host 0.0.0.0 ..."`
 # becomes argv [anvil, --host, ...] and Anvil never sees --host.
@@ -23,6 +23,12 @@ expected = {
 }
 services = doc.get("services") or {}
 failed = False
+postgres = services.get("postgres") or {}
+env = postgres.get("environment") or {}
+health = (postgres.get("healthcheck") or {}).get("test")
+if health != ["CMD", "pg_isready", "-U", env.get("POSTGRES_USER"), "-d", env.get("POSTGRES_DB")]:
+    print("postgres: expected pg_isready with separate user and database arguments", file=sys.stderr)
+    failed = True
 for name, want in expected.items():
     got = (services.get(name) or {}).get("command")
     if got != [want]:

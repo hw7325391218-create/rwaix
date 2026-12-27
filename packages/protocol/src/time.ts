@@ -3,7 +3,9 @@ import { ProtocolError } from "./errors.js";
 const ISO = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/;
 
 export function assertIso(value: string): void {
-  if (!ISO.test(value) || Number.isNaN(Date.parse(value))) {
+  const timestamp = typeof value === "string" && ISO.test(value) ? Date.parse(value) : NaN;
+  // Date.parse normalizes dates such as April 31 to the following month.
+  if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString().replace(".000Z", "Z") !== value) {
     throw new ProtocolError("SCHEMA_INVALID", `bad timestamp ${value}`);
   }
 }

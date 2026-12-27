@@ -102,3 +102,38 @@ test("section 22 duplicate reward, unauthorized slash, bridge double supply", ()
   assert.equal(book.circulating, 1000n);
   assert.equal(book.economicOutstanding(), 1000n);
 });
+
+test("reward allocation rejects negative amounts and reused claim IDs before changing balances", () => {
+  const book = ledger();
+  const invalid = (error: unknown) => error instanceof ProtocolError && error.code === "SCHEMA_INVALID";
+  const claim = {
+    claimId: "c1", serviceId: "job-1", provider: "provider-1", budgetPeriod: "2026-10",
+    amount: 10n, assetId: "RWAIX_TEST", source: "APPROVED_SUBSIDY" as const,
+  };
+  assert.throws(() => book.setBudget(claim.budgetPeriod, -1n), invalid);
+  assert.equal(book.budgets.size, 0);
+  book.setBudget(claim.budgetPeriod, 0n);
+  assert.throws(() => book.submitReward({ ...claim, amount: -1n }), invalid);
+  book.submitReward({ ...claim, amount: 0n });
+  book.claimReward(claim.claimId);
+  book.setBudget(claim.budgetPeriod, 10n);
+  assert.throws(() => book.submitReward({ ...claim, serviceId: "job-2" }),
+    (error: unknown) => error instanceof ProtocolError && error.code === "DUPLICATE_REWARD");
+  assert.equal(book.rewards.get(claim.claimId)?.state, "CLAIMED");
+  assert.equal(book.budgets.get(claim.budgetPeriod)?.allocated, 0n);
+  book.submitReward({ ...claim, claimId: "c2", serviceId: "job-2" });
+  assert.equal(book.budgets.get(claim.budgetPeriod)?.allocated, 10n);
+});
+
+test("native mint and bridge lock reject negative amounts without changing supply", () => {
+  const book = ledger();
+  const invalid = (error: unknown) => error instanceof ProtocolError && error.code === "SCHEMA_INVALID";
+  book.setSupplyCap(10n);
+  book.mintNative(10n);
+  assert.throws(() => book.mintNative(-1n), invalid);
+  assert.throws(() => book.lockForBridge("lock-1", -1n), invalid);
+  book.mintNative(0n);
+  book.lockForBridge("lock-1", 0n);
+  assert.equal(book.circulating, 10n);
+  assert.equal(book.economicOutstanding(), 10n);
+});

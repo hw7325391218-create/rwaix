@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { request } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +8,7 @@ import { start } from "../src/main.js";
 
 test("paper UI serves the NFT trade first and keeps static files intact", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "rwaix-ui-"));
-  const started = await start({ host: "127.0.0.1", port: 0, dataDir });
+  const started = await start({ host: "127.0.0.1", port: 0, databaseUrl: "", dataDir });
   const base = `http://${started.host}:${started.port}`;
   try {
     const health = await fetch(`${base}/health`);
@@ -23,6 +24,9 @@ test("paper UI serves the NFT trade first and keeps static files intact", async 
     const wellKnownBody = await wellKnown.json() as { id: string };
     assert.equal(wellKnownBody.id, healthBody.issuerDid);
     const page = await fetch(`${base}/`);
+    assert.equal(page.headers.get("x-content-type-options"), "nosniff");
+    assert.match(page.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
+    assert.equal(page.headers.get("referrer-policy"), "no-referrer");
     const html = await page.text();
     assert.match(html, /<!doctype html>/i);
     assert.match(html, /type="module"/);
@@ -112,8 +116,31 @@ test("paper UI serves the NFT trade first and keeps static files intact", async 
     const missing = await fetch(`${base}/%2e%2e/%2e%2e/package.json`);
     assert.notEqual(missing.status, 200);
     assert.doesNotMatch(await missing.text(), /rwaix-reference/);
+    const oversized = await new Promise<{ status: number | undefined; body: unknown }>((resolve, reject) => {
+      let settled = false;
+      const req = request(`${base}/api/scenarios/nft/run`, {
+        method: "POST",
+        headers: { "content-length": String(2 * 1024 * 1024 + 1) },
+      }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          settled = true;
+          resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+        });
+      });
+      req.on("error", (err) => { if (!settled) reject(err); });
+      req.flushHeaders();
+    });
+    assert.equal(oversized.status, 413);
+    assert.deepEqual(oversized.body, { error: "BODY_TOO_LARGE" });
+    assert.match(await (await fetch(`${base}/metrics`)).text(), /^rwaix_journal_entries 3$/m);
+    const unavailable = await fetch(`${base}/api/deploy/initcode?contract=constructor`);
+    assert.equal(unavailable.status, 503);
+    assert.deepEqual(await unavailable.json(), { error: "BYTECODE_UNAVAILABLE", message: "bytecode unavailable" });
   } finally {
     started.server.close();
+    await started.closed;
     await rm(dataDir, { recursive: true, force: true });
   }
 });

@@ -5,7 +5,6 @@ import { fileURLToPath } from "node:url";
 import { NetworkLedger } from "@rwaix/economics";
 import { evaluatePolicy } from "@rwaix/policy-engine";
 import {
-  canonicalStringify,
   digestPrefixed,
   sha256Hex,
   validateBySchemaId,
@@ -288,16 +287,21 @@ function vectors(): VectorResult[] {
       book.bridgeMint("M", "L", 4n);
       expectCode(() => book.bridgeMint("M", "L", 4n), "BRIDGE_DOUBLE_SUPPLY");
     }),
-    pass("schema-freeze", "N10", "MUST", () => {
-      const freeze = JSON.parse(readFileSync(join(root, "packages/schemas/v1/freeze.json"), "utf8")) as { files: Record<string, string> };
-      const dir = join(root, "packages/schemas/v1");
-      for (const file of readdirSync(dir).filter((name) => name.endsWith(".json") && name !== "freeze.json").sort()) {
-        const body = JSON.parse(readFileSync(join(dir, file), "utf8")) as unknown;
-        const got = `sha256:${sha256Hex(canonicalStringify(body))}`;
-        if (freeze.files[file] !== got) throw new Error(`freeze drift ${file}`);
-      }
-    }),
+    pass("schema-freeze", "N10", "MUST", () => checkSchemaFreeze(join(root, "packages/schemas/v1"))),
   ];
+}
+
+export function checkSchemaFreeze(dir: string): void {
+  const freeze = JSON.parse(readFileSync(join(dir, "freeze.json"), "utf8")) as { files: Record<string, string> };
+  const files = new Set(readdirSync(dir).filter((name) => name.endsWith(".json") && name !== "freeze.json").sort());
+  for (const file of Object.keys(freeze.files)) {
+    if (!files.has(file)) throw new Error(`missing frozen file ${file}`);
+  }
+  for (const file of files) {
+    if (!Object.hasOwn(freeze.files, file)) throw new Error(`unexpected schema file ${file}`);
+    const body = JSON.parse(readFileSync(join(dir, file), "utf8")) as unknown;
+    if (freeze.files[file] !== digestPrefixed(body)) throw new Error(`freeze drift ${file}`);
+  }
 }
 
 function fromVector(results: VectorResult[], moduleId: string, vectorId: string, notes: string): ModuleStatus {

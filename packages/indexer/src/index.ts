@@ -138,14 +138,24 @@ export class JsonRpcChain implements ChainRpc {
   ) {}
 
   private async rpc(method: string, params: unknown[]): Promise<unknown> {
-    const response = await this.fetchImpl(this.url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    });
-    const body = (await response.json()) as { result?: unknown; error?: { message?: string } };
-    if (body.error) throw new Error(body.error.message ?? method);
-    return body.result ?? null;
+    try {
+      const response = await this.fetchImpl(this.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error("HTTP error");
+      }
+      const body = (await response.json()) as { result?: unknown; error?: unknown };
+      if (body.error) throw new Error("RPC error");
+      return body.result ?? null;
+    } catch {
+      // RPC text and parse errors can contain operator URLs or response fragments.
+      throw new Error(`RPC failed: ${method}`);
+    }
   }
 
   async latest(): Promise<ChainBlock | null> {

@@ -12,7 +12,9 @@ export class VcApiError extends Error {
   }
 }
 
-const resourceCache = new Map<string, Uint8Array>();
+const MAX_RESOURCE_BYTES = 1_000_000;
+const MAX_CACHE_ENTRIES = 64;
+const resourceCache = new Map<string, { sri: string; multibase: string; expires: number }>();
 
 function isUrl(value: unknown): value is string {
   if (typeof value !== "string" || value.length === 0 || /\s/.test(value)) return false;
@@ -72,28 +74,44 @@ function walkNames(value: unknown): void {
   }
 }
 
-async function fetchResource(url: string): Promise<Uint8Array> {
+async function resourceDigests(url: string, signal: AbortSignal) {
   const cached = resourceCache.get(url);
-  if (cached) return cached;
+  if (cached && cached.expires > Date.now()) return cached;
   if (!url.startsWith("https://")) throw new VcApiError(400, "relatedResource id must be https");
-  const response = await fetch(url);
-  if (!response.ok) throw new VcApiError(400, `relatedResource ${url} returned ${response.status}`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.byteLength > 1_000_000) throw new VcApiError(400, "relatedResource is too large");
-  resourceCache.set(url, bytes);
-  return bytes;
-}
-
-function digestSri(hash: Uint8Array): string {
-  return `sha384-${Buffer.from(hash).toString("base64")}`;
-}
-
-function multibaseSha256(bytes: Uint8Array): string {
-  return `u${Buffer.from(sha256(bytes)).toString("base64url")}`;
+  const response = await fetch(url, { redirect: "error", signal });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new VcApiError(400, `relatedResource returned ${response.status}`);
+  }
+  // Hash the decoded stream incrementally, including responses without Content-Length.
+  const sri = sha384.create();
+  const multibase = sha256.create();
+  let size = 0;
+  if (response.body) {
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > MAX_RESOURCE_BYTES) throw new VcApiError(400, "relatedResource is too large");
+      sri.update(chunk);
+      multibase.update(chunk);
+    }
+  }
+  const result = {
+    sri: `sha384-${Buffer.from(sri.digest()).toString("base64")}`,
+    multibase: `u${Buffer.from(multibase.digest()).toString("base64url")}`,
+    expires: Date.now() + 300_000,
+  };
+  // Don't retain arbitrarily long URLs or the resource bodies themselves.
+  if (url.length <= 4096) {
+    resourceCache.set(url, result);
+    if (resourceCache.size > MAX_CACHE_ENTRIES) resourceCache.delete(resourceCache.keys().next().value!);
+  }
+  return result;
 }
 
 async function assertRelatedResource(value: unknown): Promise<void> {
   const resources = asObjects(value, "relatedResource");
+  if (resources.length > 16) throw new VcApiError(400, "too many related resources");
+  const signal = AbortSignal.timeout(15_000);
   const seen = new Set<string>();
   for (const resource of resources) {
     if (!isUrl(resource.id)) throw new VcApiError(400, "relatedResource.id must be a URL");
@@ -104,10 +122,9 @@ async function assertRelatedResource(value: unknown): Promise<void> {
     if (typeof sri !== "string" && typeof multibase !== "string") {
       throw new VcApiError(400, "relatedResource requires digestSRI or digestMultibase");
     }
-    const bytes = await fetchResource(resource.id);
-    const hash = sha384(bytes);
-    if (typeof sri === "string" && sri !== digestSri(hash)) throw new VcApiError(400, "relatedResource digestSRI does not match");
-    if (typeof multibase === "string" && multibase !== multibaseSha256(bytes)) {
+    const digests = await resourceDigests(resource.id, signal);
+    if (typeof sri === "string" && sri !== digests.sri) throw new VcApiError(400, "relatedResource digestSRI does not match");
+    if (typeof multibase === "string" && multibase !== digests.multibase) {
       throw new VcApiError(400, "relatedResource digestMultibase does not match");
     }
   }

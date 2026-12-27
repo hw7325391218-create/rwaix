@@ -75,18 +75,22 @@ export async function shutdownProver(): Promise<void> {
   await curve.terminate();
 }
 
+async function noteSignedProof(service: ReferenceService, signed: SignedRequest, proof: RangeProof): Promise<void> {
+  const digest = digestPrefixed(proof);
+  if (!(await verifyRange(proof))) throw new ProtocolError("SIGNATURE_INVALID", "range proof rejected");
+  if (!signed.request.zkProof || digestPrefixed(signed.request.zkProof) !== digest) {
+    throw new ProtocolError("SCHEMA_INVALID", "signed zkProof does not match the verified proof");
+  }
+  service.noteProof(digest);
+}
+
 /** Verify a range proof, note its digest, then submit the signed evidence. */
 export async function submitEvidenceWithProof(
   service: ReferenceService,
   signed: SignedRequest,
   proof: RangeProof,
 ): Promise<ReturnType<ReferenceService["submitEvidence"]>> {
-  if (!(await verifyRange(proof))) throw new ProtocolError("SIGNATURE_INVALID", "range proof rejected");
-  const request = signed.request;
-  if (digestPrefixed(request.zkProof) !== digestPrefixed(proof)) {
-    throw new ProtocolError("SCHEMA_INVALID", "signed zkProof does not match the verified proof");
-  }
-  service.noteProof(digestPrefixed(proof));
+  await noteSignedProof(service, signed, proof);
   return service.submitEvidence(signed);
 }
 
@@ -95,7 +99,6 @@ export async function verifyReceiptWithProof(
   signed: SignedRequest,
   proof: RangeProof,
 ): Promise<ReturnType<ReferenceService["verifyReceipt"]>> {
-  if (!(await verifyRange(proof))) throw new ProtocolError("SIGNATURE_INVALID", "range proof rejected");
-  service.noteProof(digestPrefixed(proof));
+  await noteSignedProof(service, signed, proof);
   return service.verifyReceipt(signed);
 }

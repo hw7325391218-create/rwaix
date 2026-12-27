@@ -101,7 +101,7 @@ pnpm demo
 
 ## W3C VC 互操作与测试密钥声明
 
-`pnpm vc-interop` 用固定提交的 W3C VC 测试套件测试本地 VC-API：118/87/102 通过，0 失败。详见 [`docs/interop/README.md`](docs/interop/README.md)。
+`pnpm vc-interop` 用固定提交的 W3C VC 测试套件测试本地 VC-API。基线报告分别记录 118/87/102 条通过结果，对应 59/44/51 个测试用例，失败数为 0。详见[计数说明](docs/interop/README.md)。
 
 > **警告：** VC-API 的签发密钥（包括公开端点 `https://www.rwaix.io/vc-api/`）是由源码中固定种子派生的公开测试密钥。其签名不代表任何身份信任。可设置 `RWAIX_VC_EDDSA_SEED_HEX` 和 `RWAIX_VC_ECDSA_KEY_HEX` 使用自己的密钥。
 
@@ -110,7 +110,7 @@ GitHub Actions 在 push 和 pull request 上运行 `pnpm acceptance`，并把 JS
 合约（Foundry 1.x，Solidity 0.8.26）。`contracts/lib` 不入库：
 
 ```bash
-forge install foundry-rs/forge-std@v1.17.0
+(cd contracts && forge install foundry-rs/forge-std@v1.17.0)
 forge test --root contracts
 ```
 

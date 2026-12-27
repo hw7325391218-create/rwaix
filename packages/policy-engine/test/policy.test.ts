@@ -99,4 +99,65 @@ test("timeout, unknown predicate, and unknown field do not become ALLOW", () => 
     assert.equal(field.decision.decision, "DENY");
     assert.ok(field.decision.reasonCodes.includes("UNKNOWN_FIELD"));
   }
+  extra.policy.unknownField = "IGNORE_BEHAVIOR_KEEP_SIGNED";
+  const ignored = evaluatePolicy(extra);
+  assert.ok(ignored.ok);
+  assert.equal(ignored.decision.decision, "ALLOW");
+  assert.equal(ignored.decision.dependencyGraphDigest, digestPrefixed(extra.graph));
+});
+
+test("predicate names and required parameters must be own properties", () => {
+  const request = input();
+  request.policy.rules = [{ id: "x", predicate: "constructor", params: {} }];
+  const unknown = evaluatePolicy(request);
+  assert.ok(!unknown.ok);
+  assert.equal(unknown.error, "UNKNOWN_PREDICATE");
+
+  request.policy.rules = [{ id: "x", predicate: "requiredPresent", params: Object.create({ fields: ["challengeId"] }) }];
+  const missing = evaluatePolicy(request);
+  assert.ok(!missing.ok);
+  assert.equal(missing.error, "SCHEMA_INVALID");
+});
+
+test("terms and evidence can explicitly supply a name inherited from Object.prototype", () => {
+  const request = input();
+  request.policy.allowedFields = ["constructor"];
+  request.policy.rules = [
+    { id: "present", predicate: "requiredPresent", params: { fields: ["constructor"] } },
+    { id: "equals", predicate: "fieldEquals", params: { field: "constructor", equals: "value" } },
+    { id: "scope", predicate: "domainScopeMatch", params: { fields: ["constructor"] } },
+  ];
+  const node = request.graph.nodes[0];
+  node.payload = {};
+  const missing = evaluatePolicy(request);
+  assert.ok(missing.ok);
+  assert.equal(missing.decision.decision, "INDETERMINATE");
+  assert.ok(missing.decision.predicateResults.every((result) => result.reasonCode === "MISSING_REQUIRED_FIELD"));
+
+  request.terms = { constructor: "value" };
+  const inherited = evaluatePolicy(request);
+  assert.ok(inherited.ok);
+  assert.equal(inherited.decision.decision, "INDETERMINATE");
+  node.payload = { constructor: "value" };
+  const supplied = evaluatePolicy(request);
+  assert.ok(supplied.ok);
+  assert.equal(supplied.decision.decision, "ALLOW");
+});
+
+test("domain scope ignores non-string evidence and rejects conflicting strings", () => {
+  const request = input();
+  request.policy.rules = [{ id: "scope", predicate: "domainScopeMatch", params: { fields: ["challengeId"] } }];
+  const node = request.graph.nodes[0];
+  node.payload = { challengeId: 1 };
+  const missing = evaluatePolicy(request);
+  assert.ok(missing.ok);
+  assert.equal(missing.decision.decision, "INDETERMINATE");
+  request.graph.nodes.push({ ...node, nodeId: "n2", payload: { challengeId: "c" } });
+  const matched = evaluatePolicy(request);
+  assert.ok(matched.ok);
+  assert.equal(matched.decision.decision, "ALLOW");
+  request.graph.nodes.push({ ...node, nodeId: "n3", payload: { challengeId: "other" } });
+  const conflict = evaluatePolicy(request);
+  assert.ok(conflict.ok);
+  assert.deepEqual(conflict.decision.reasonCodes, ["DOMAIN_POLICY_SCOPE_MISMATCH"]);
 });

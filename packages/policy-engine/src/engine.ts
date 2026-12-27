@@ -171,14 +171,6 @@ function analyze(graph: EvidenceGraph, budget: TrustPolicy["budget"]): GraphFact
   return { cyclic, nodes: graph.nodes.length, edges: graph.edges.length, depth: graph.nodes.length === 0 ? 0 : depth, steps };
 }
 
-function payloadStrings(node: EvidenceNode): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(node.payload ?? {})) {
-    if (typeof value === "string") out[key] = value;
-  }
-  return out;
-}
-
 function unique(values: string[]): string[] {
   return [...new Set(values)];
 }
@@ -196,26 +188,25 @@ function indet(ruleId: string, predicate: string, reasonCode: string): Predicate
 }
 
 function checkParams(predicate: string, params: Record<string, unknown>): void {
+  if (!Object.hasOwn(PARAMS, predicate)) throw new ProtocolError("UNKNOWN_PREDICATE", predicate);
   const allowed = PARAMS[predicate];
-  if (!allowed) throw new ProtocolError("UNKNOWN_PREDICATE", predicate);
   for (const key of Object.keys(params)) {
     if (!allowed.includes(key)) throw new ProtocolError("UNKNOWN_FIELD", `unknown param ${predicate}.${key}`);
   }
   for (const key of allowed) {
-    if (!(key in params)) throw new ProtocolError("SCHEMA_INVALID", `missing param ${predicate}.${key}`);
+    if (!Object.hasOwn(params, key)) throw new ProtocolError("SCHEMA_INVALID", `missing param ${predicate}.${key}`);
   }
 }
 
 function unknownPayload(policy: TrustPolicy, graph: EvidenceGraph): PredicateResult | undefined {
+  if (policy.unknownField === "IGNORE_BEHAVIOR_KEEP_SIGNED") return undefined;
   const allowed = new Set(policy.allowedFields);
-  const extra: string[] = [];
   for (const node of graph.nodes) {
-    for (const key of Object.keys(node.payload ?? {})) {
-      if (!allowed.has(key)) extra.push(key);
+    if (!node.payload) continue;
+    for (const key of Object.keys(node.payload)) {
+      if (!allowed.has(key)) return deny("unknown-fields", "unknownField", "UNKNOWN_FIELD");
     }
   }
-  if (extra.length === 0 || policy.unknownField === "IGNORE_BEHAVIOR_KEEP_SIGNED") return undefined;
-  return deny("unknown-fields", "unknownField", "UNKNOWN_FIELD");
 }
 
 function evalRule(
@@ -263,7 +254,7 @@ function evalRule(
       const field = params.field;
       const equals = params.equals;
       if (typeof field !== "string" || typeof equals !== "string") throw new ProtocolError("SCHEMA_INVALID", "fieldEquals");
-      if (!(field in terms)) return indet(id, predicate, "MISSING_REQUIRED_FIELD");
+      if (!Object.hasOwn(terms, field)) return indet(id, predicate, "MISSING_REQUIRED_FIELD");
       return terms[field] === equals ? pass(id, predicate) : deny(id, predicate, "POLICY_NOT_SATISFIED");
     }
     case "graphAcyclic":
@@ -284,7 +275,7 @@ function evalRule(
     }
     case "requiredPresent": {
       for (const field of asStringArray(params.fields, "fields")) {
-        if (!terms[field]) return indet(id, predicate, "MISSING_REQUIRED_FIELD");
+        if (!Object.hasOwn(terms, field) || !terms[field]) return indet(id, predicate, "MISSING_REQUIRED_FIELD");
       }
       return pass(id, predicate);
     }
@@ -293,16 +284,16 @@ function evalRule(
     case "domainScopeMatch": {
       const fields = asStringArray(params.fields, "fields");
       for (const field of fields) {
-        if (!(field in terms)) return indet(id, predicate, "MISSING_REQUIRED_FIELD");
-        const seen = new Set<string>();
-        for (const node of graph.nodes) {
-          const payload = payloadStrings(node);
-          if (field in payload) seen.add(payload[field] as string);
+        if (!Object.hasOwn(terms, field)) return indet(id, predicate, "MISSING_REQUIRED_FIELD");
+        let matched = false;
+        for (const { payload } of graph.nodes) {
+          if (!payload || !Object.hasOwn(payload, field)) continue;
+          const value = payload[field];
+          if (typeof value !== "string") continue;
+          if (value !== terms[field]) return deny(id, predicate, "DOMAIN_POLICY_SCOPE_MISMATCH");
+          matched = true;
         }
-        if (seen.size === 0) return indet(id, predicate, "MISSING_REQUIRED_FIELD");
-        if (seen.size !== 1 || !seen.has(terms[field] as string)) {
-          return deny(id, predicate, "DOMAIN_POLICY_SCOPE_MISMATCH");
-        }
+        if (!matched) return indet(id, predicate, "MISSING_REQUIRED_FIELD");
       }
       return pass(id, predicate);
     }

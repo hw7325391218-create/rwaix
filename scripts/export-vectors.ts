@@ -101,6 +101,9 @@ const issued = issueSelectiveDisclosure(issuer, { shown: "yes", hidden: "secret"
 const disclosure = disclosureFor("salt-shown-00000001", "shown", "yes");
 const bits = emptyBitstring();
 setBit(bits, 94567, true);
+const compressedBits = gzipSync(bits);
+// Pin the fixture's gzip OS byte to Unix (RFC 1952 §2.3.1) across build hosts.
+compressedBits[9] = 3;
 const out = {
   canonical: values.map((value) => ({ value, canonical: canonicalStringify(value), digest: digestPrefixed(value) })),
   policies: [
@@ -111,7 +114,7 @@ const out = {
     pack("nft-copyright", nftCopyright, nftTerms, nftPolicy, nftContext),
   ],
   sdJwt: { disclosure, digest: disclosureDigest(disclosure), issuerJws: issued.issuerJws, publicKeyHex: Buffer.from(issuer.publicKey).toString("hex") },
-  status: { gzipHex: gzipSync(bits).toString("hex"), index: 94567, bit: 1 },
+  status: { gzipHex: compressedBits.toString("hex"), index: 94567, bit: 1 },
 };
 const file = join(root, "verifiers/vectors/kernel.json");
 mkdirSync(dirname(file), { recursive: true });

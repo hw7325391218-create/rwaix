@@ -8,7 +8,7 @@ Requirements: Node.js 22 and pnpm 10.33.3. Foundry 1.8.5 is required for the con
 
 ```bash
 pnpm install --frozen-lockfile
-forge install foundry-rs/forge-std@v1.17.0
+(cd contracts && forge install foundry-rs/forge-std@v1.17.0)
 pnpm typecheck
 pnpm test
 pnpm conformance

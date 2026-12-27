@@ -54,7 +54,7 @@ Compose reads these from the shell or from a `.env` file in the working director
 | `POSTGRES_DB` | `rwaix` | Database name |
 | `DID_AUTHORITY` | `127.0.0.1:8787` | Host, `host:port`, or `host:path` passed to `did:web` |
 
-The password is placed into `DATABASE_URL` as-is. Use a URL-safe password, with no `@`, `:`, `/`, or spaces, or percent-encode that same value in `POSTGRES_PASSWORD` and in any backup URL.
+Compose uses the same password for Postgres initialization and `DATABASE_URL`. Choose a strong password using only ASCII letters, digits, `-`, `.`, `_`, and `~`. Avoid percent encoding in `POSTGRES_PASSWORD` because the URL parser decodes escapes while Postgres stores them literally.
 
 ```bash
 export POSTGRES_PASSWORD='choose-a-url-safe-password'
@@ -129,15 +129,15 @@ deploy/healthcheck.sh http://127.0.0.1:8787
 DATABASE_URL="postgres://${POSTGRES_USER:-rwaix}:${POSTGRES_PASSWORD:-rwaix}@127.0.0.1:5432/${POSTGRES_DB:-rwaix}" deploy/backup.sh
 ```
 
-Without `DATABASE_URL`, the script archives the PGlite directory. Restore a Postgres dump with `psql`. Restore PGlite by unpacking the tar over `data/pglite` while the API is stopped. A restore brings back the journal. It does not move tokens and it does not clear a revoked credential.
+Without `DATABASE_URL`, stop the API before archiving the PGlite directory. The script publishes the archive or dump only after the write succeeds. Restore a Postgres dump with `psql`. For PGlite, keep the API stopped, preserve the old directory separately and unpack the archive into the parent of `DATA_DIR` (default `data/`). A restore brings back the journal.
 
 ## Account recovery
 
-The recovery flow is in `@rwaix/identity`. A proposal needs the guardian threshold. Execution waits out the delay. The controller or a guardian can freeze a proposal. Removing a guardian drops that guardian's approval. Execution rotates the controller version. `assetsMoved` and `credentialsRestored` stay false. Revoked credential ids stay revoked.
+The recovery flow is in `@rwaix/identity`. A guardian can propose recovery. Execution requires the current threshold of approvals and waits out the delay. The controller or a guardian can freeze a proposal. Removing a guardian drops that guardian's approval. Removing the last guardian leaves recovery unavailable. Execution rotates the controller version. `assetsMoved` and `credentialsRestored` stay false. Revoked credential ids stay revoked.
 
 ## Bridge and 4337
 
-`forge test --root contracts` is the checked path for the lock/mint pair and the local entrypoint. Replay of a message id reverts. The minted total is compared with the locked total in that test. `Deploy.s.sol` can place the same contracts on the two compose chains. There is no long-running relayer, no light client, and no claim that this is a production bridge. The token admin remains a minter on the placeholder token. The local entrypoint is not the canonical ERC-4337 bundler. Session keys cannot widen scope or expiry. Child agent grants cannot widen tools, payees, assets, or amount.
+`forge test --root contracts` checks the lock/mint pair and the local entrypoint. Replay of a message id reverts. The bridge test grants mint authority to the remote contract explicitly. The Compose deployment omits that grant, so deployment alone cannot relay mints. There is no long-running relayer or light client. The local entrypoint checks session expiry and a scope label. The label does not constrain the call target, value or data. Use disposable local accounts only.
 
 ## What to do when something is wrong
 
