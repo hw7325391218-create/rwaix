@@ -113,6 +113,19 @@ contract ReferenceTest is Test {
         vm.stopPrank();
     }
 
+    function test_repeatedFailureKeepsCoverageOfOtherAttempts() public {
+        vm.startPrank(admin);
+        fees.openObligation(bytes32("fee"), FeeModule.Kind.NetworkFee, RWAIX, 100);
+        fees.reserve(bytes32("fee"), bytes32("a1"), RWAIX, 40);
+        fees.reserve(bytes32("fee"), bytes32("a2"), RWAIX, 50);
+        fees.confirmFailed(bytes32("a1"));
+        assertEq(fees.coverage(bytes32("fee")), 50);
+        vm.expectRevert(FeeModule.StateConflict.selector);
+        fees.confirmFailed(bytes32("a1"));
+        assertEq(fees.coverage(bytes32("fee")), 50);
+        vm.stopPrank();
+    }
+
     function test_section22_duplicateReward() public {
         vm.startPrank(admin);
         rewards.setBudget(bytes32("2026-10"), 100);
@@ -120,7 +133,11 @@ contract ReferenceTest is Test {
         vm.expectRevert(RewardModule.DuplicateReward.selector);
         rewards.approve(bytes32("c2"), bytes32("job"), user, bytes32("2026-10"), 40);
         vm.stopPrank();
+        vm.expectRevert(abi.encodeWithSelector(Roles.Unauthorized.selector, keccak256("REWARD_APPROVER")));
         rewards.claim(bytes32("c1"));
+        vm.prank(user);
+        rewards.claim(bytes32("c1"));
+        vm.prank(user);
         vm.expectRevert(RewardModule.DuplicateReward.selector);
         rewards.claim(bytes32("c1"));
         assertEq(rewards.budgetAllocated(bytes32("2026-10")), 40);
@@ -208,6 +225,45 @@ contract ReferenceTest is Test {
         vm.prank(admin);
         finality.setInclusion(bytes32("op"), FinalityGate.Inclusion.Final);
         assertTrue(finality.consume(bytes32("op")));
+    }
+
+    function test_controllerCannotEndAnAdministrativeSuspension() public {
+        vm.startPrank(user);
+        registry.register(bytes32("obj"), user);
+        registry.publish(bytes32("obj"), 1, bytes32("digest-1"));
+        registry.transition(bytes32("obj"), ObjectRegistry.Lifecycle.Suspended);
+        registry.transition(bytes32("obj"), ObjectRegistry.Lifecycle.Active);
+        vm.stopPrank();
+        vm.prank(admin);
+        registry.transition(bytes32("obj"), ObjectRegistry.Lifecycle.Suspended);
+        assertTrue(registry.onHold(bytes32("obj")));
+        bytes memory refused = abi.encodeWithSelector(Roles.Unauthorized.selector, keccak256("STATUS_ADMIN"));
+        vm.startPrank(user);
+        vm.expectRevert(refused);
+        registry.transition(bytes32("obj"), ObjectRegistry.Lifecycle.Active);
+        vm.expectRevert(refused);
+        registry.transition(bytes32("obj"), ObjectRegistry.Lifecycle.Retired);
+        vm.stopPrank();
+        vm.prank(admin);
+        registry.transition(bytes32("obj"), ObjectRegistry.Lifecycle.Active);
+        vm.prank(user);
+        registry.transition(bytes32("obj"), ObjectRegistry.Lifecycle.Retired);
+    }
+
+    function test_testTokensRefuseTheZeroAddress() public {
+        vm.startPrank(admin);
+        token.mint(admin, 1);
+        vm.expectRevert(Roles.ZeroAddress.selector);
+        token.mint(address(0), 1);
+        vm.expectRevert(Roles.ZeroAddress.selector);
+        token.transfer(address(0), 1);
+        dcnft.mint(admin, 1, bytes32("series"), bytes32("rights"), "ipfs://frozen");
+        dcnft.setTransfersEnabled(true);
+        vm.expectRevert(Roles.ZeroAddress.selector);
+        dcnft.mint(address(0), 2, bytes32("series"), bytes32("rights"), "ipfs://frozen");
+        vm.expectRevert(Roles.ZeroAddress.selector);
+        dcnft.transferFrom(admin, address(0), 1);
+        vm.stopPrank();
     }
 
     function test_mainnetMintIsRefused() public {

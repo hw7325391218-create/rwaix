@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { digestPrefixed, validateBySchemaId } from "@rwaix/protocol";
-import { buildManifest, checkSchemaFreeze, refuseMustWaiver } from "../src/execute.js";
+import { buildManifest, checkSchemaFreeze, codeDigest, moduleStatuses, refuseMustWaiver } from "../src/execute.js";
 
 test("schema freeze detects missing, changed and unexpected JSON files", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "rwaix-freeze-"));
@@ -33,4 +33,27 @@ test("conformance manifest marks unfinished modules 未评测 and validates", as
   assert.equal(manifest.conformanceClaim.passed, true);
   assert.match(manifest.conformanceClaim.statement, /not certification/);
   assert.throws(() => refuseMustWaiver(), /cannot be waived/);
+
+  const { results } = manifest;
+  assert.ok(moduleStatuses(results).every((item) => item.status === "pass"));
+  for (const { vectorId } of results) {
+    const failing = results.map((item) => (item.vectorId === vectorId ? { ...item, result: "fail" as const, notes: "broken" } : item));
+    const failed = moduleStatuses(failing).filter((item) => item.status === "fail");
+    assert.ok(failed.length > 0 && failed.every((item) => item.notes === "broken"), `${vectorId} fails no module`);
+  }
+  assert.ok(moduleStatuses([]).every((item) => item.status === "未评测"));
+});
+
+test("the code digest follows source files and ignores tests, output and dependencies", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rwaix-code-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const name of ["src", "test", "out", "node_modules"]) mkdirSync(join(dir, "packages/a", name), { recursive: true });
+  const write = (path: string, text: string) => writeFileSync(join(dir, path), text);
+  write("VERSION", "1");
+  write("packages/a/src/index.ts", "one");
+  const before = codeDigest(dir, ["VERSION", "packages"]);
+  for (const name of ["test", "out", "node_modules"]) write(`packages/a/${name}/index.ts`, "ignored");
+  assert.equal(codeDigest(dir, ["VERSION", "packages"]), before);
+  write("packages/a/src/index.ts", "two");
+  assert.notEqual(codeDigest(dir, ["VERSION", "packages"]), before);
 });

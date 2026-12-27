@@ -38,8 +38,8 @@
     "@rwaix/protocol": "workspace:*",
     "@rwaix/sdk": "workspace:*",
     "@rwaix/status-list": "workspace:*",
-    "@types/node": "^22.15.0",
-    "tsx": "^4.20.3",
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.16",
     "typescript": "^5.9.2"
   }
 }

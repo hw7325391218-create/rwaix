@@ -89,8 +89,11 @@ export class ReferenceService {
   readonly network = new NetworkLedger();
   readonly rights = new RightsLedger();
   readonly audience: string;
+  readonly chainId: string;
   private readonly objects = new Map<string, ObjectRecord>();
   private readonly versions = new Map<string, Map<string, VersionRecord>>();
+  /** Objects suspended by someone other than their controller. The controller cannot end that. */
+  private readonly onHold = new Set<string>();
   private readonly evidence = new Map<string, unknown>();
   private readonly receipts = new Map<string, StoredReceipt>();
   private readonly intents = new Map<string, IntentRecord>();
@@ -105,8 +108,9 @@ export class ReferenceService {
   private readonly trades: TradeBook;
   private readonly clockValue: Clock;
 
-  constructor(private readonly opts: { clock?: Clock; verifier: P256Key; audience?: string; grants?: Array<{ signer: string; role: Role }> }) {
+  constructor(private readonly opts: { clock?: Clock; verifier: P256Key; audience?: string; chainId?: string; grants?: Array<{ signer: string; role: Role }> }) {
     this.audience = opts.audience ?? SERVICE_AUDIENCE;
+    this.chainId = opts.chainId ?? "31337";
     this.clockValue = opts.clock ?? new ManualClock("2026-10-11T00:00:00Z");
     this.trades = new TradeBook(this.clockValue, this.network);
     for (const grant of opts.grants ?? []) this.grant(grant.signer, grant.role);
@@ -164,8 +168,13 @@ export class ReferenceService {
       const transition = request.lifecycleTransition as ObjectRecord["lifecycleState"] | undefined;
       if (transition) {
         if (transition === "REVOKED" && !this.has(signer, "STATUS_ADMIN")) throw new ProtocolError("UNAUTHORIZED");
+        if (this.onHold.has(object.objectId) && !this.has(signer, "REGISTRAR") && !this.has(signer, "STATUS_ADMIN")) {
+          throw new ProtocolError("UNAUTHORIZED", "the controller did not impose this suspension");
+        }
         if (!LIFECYCLE[object.lifecycleState].includes(transition)) throw new ProtocolError("LIFECYCLE_TERMINAL", `${object.lifecycleState} -> ${transition}`);
         object.lifecycleState = transition;
+        if (transition === "SUSPENDED" && signer !== object.controller) this.onHold.add(object.objectId);
+        else this.onHold.delete(object.objectId);
       } else if (object.lifecycleState === "DRAFT") {
         object.lifecycleState = "ACTIVE";
       } else if (object.lifecycleState === "REVOKED" || object.lifecycleState === "RETIRED") {
@@ -285,9 +294,10 @@ export class ReferenceService {
       }
       if (request.subjectRef) {
         const subjectRef = String(request.subjectRef);
-        const snapshot = request.snapshot as { entries?: Array<{ subjectRef: string; status: string }> } | undefined;
-        const entry = snapshot
-          ? snapshot.entries?.find((item) => item.subjectRef === subjectRef)
+        const snapshot = request.snapshot as { entries: Array<{ subjectRef: string; status: string }> } | undefined;
+        const entries = snapshot?.entries.filter((item) => item.subjectRef === subjectRef);
+        const entry = entries
+          ? entries.find((item) => item.status !== "ACTIVE") ?? entries[0]
           : this.status.get(subjectRef);
         if (!entry) {
           result.subjectStatus = "UNKNOWN";
@@ -301,7 +311,10 @@ export class ReferenceService {
           }
         }
       }
-      if (request.statusList && request.statusProof && request.statusIndex && request.statusPurpose) {
+      if (request.statusList || request.statusProof || request.statusIndex || request.statusPurpose) {
+        if (!request.statusList || !request.statusProof || !request.statusIndex || !request.statusPurpose) {
+          throw new ProtocolError("SCHEMA_INVALID", "a status list needs its proof, index and purpose");
+        }
         const listed = verifyStatusList({
           credential: request.statusList as StatusListCredential,
           proof: String(request.statusProof),
@@ -404,18 +417,17 @@ export class ReferenceService {
       const intent = this.intents.get(String(request.intentId));
       if (!intent) throw new ProtocolError("NOT_FOUND", "intent");
       const inclusion = String(request.inclusion);
+      // A late notice is reported, but it cannot reopen a settled intent or turn an unknown outcome into a new attempt.
+      const settled = intent.state === "EXECUTED" || intent.state === "FAILED_CONFIRMED";
       if (inclusion === "REORGED") {
-        intent.inclusion = "REORGED";
-        intent.state = "PREPARED";
+        if (!settled) intent.inclusion = "REORGED";
         throw new ProtocolError("CHAIN_EVENT_REORGED", "reorged operation is re-checked and is not treated as final");
       }
       if (inclusion !== "FINAL") {
-        intent.inclusion = inclusion === "INCLUDED" ? "INCLUDED" : "SUBMITTED";
+        if (!settled) intent.inclusion = inclusion === "INCLUDED" ? "INCLUDED" : "SUBMITTED";
         throw new ProtocolError("FINALITY_NOT_REACHED", "authorization waits for the configured finality condition");
       }
-      if (intent.state !== "PREPARED" && intent.state !== "OUTCOME_UNKNOWN") {
-        throw new ProtocolError("STATE_CONFLICT", intent.state);
-      }
+      if (settled) throw new ProtocolError("STATE_CONFLICT", intent.state);
       intent.inclusion = "FINAL";
       const mode = String(request.mode);
       if (mode === "TIMEOUT") {
@@ -496,34 +508,11 @@ export class ReferenceService {
   agent(signed: SignedRequest): Result<unknown> {
     return this.mutate("agent", "rwaix.request.agent.v1", signed, (signer, request) => {
       const op = String(request.op);
-      if (op === "OPEN") {
-        const grant = request.grant as Record<string, unknown>;
-        return this.budgets.open({
-          grantId: String(grant.grantId),
-          controller: signer,
-          agent: String(grant.agent),
-          tools: asStrings(grant.tools),
-          payees: asStrings(grant.payees),
-          assets: asStrings(grant.assets),
-          cap: BigInt(String(grant.cap)),
-          expiry: String(grant.expiry),
-          allowRedelegate: grant.allowRedelegate === true,
-        });
-      }
+      if (op === "OPEN") return this.budgets.open({ ...asGrant(request.grant), controller: signer });
       if (op === "DELEGATE") {
-        const grant = request.grant as Record<string, unknown>;
         const parent = this.budgets.view(String(request.parentId));
         if (signer !== parent.agent && signer !== parent.controller) throw new ProtocolError("UNAUTHORIZED", "delegation signer");
-        return this.budgets.delegate(String(request.parentId), {
-          grantId: String(grant.grantId),
-          agent: String(grant.agent),
-          tools: asStrings(grant.tools),
-          payees: asStrings(grant.payees),
-          assets: asStrings(grant.assets),
-          cap: BigInt(String(grant.cap)),
-          expiry: String(grant.expiry),
-          allowRedelegate: grant.allowRedelegate === true,
-        });
+        return this.budgets.delegate(parent.grantId, asGrant(request.grant));
       }
       if (op === "FREEZE") {
         this.budgets.freeze(String(request.grantId), signer);
@@ -537,11 +526,13 @@ export class ReferenceService {
     this.notedProofs.add(digest);
   }
 
+  /** A copy, so that later requests do not change a snapshot before it is written. */
   toJSON(): unknown {
-    return {
+    return structuredClone({
       stateVersion: 1,
       objects: [...this.objects.values()],
       versions: [...this.versions].map(([objectId, versions]) => [objectId, [...versions.values()]]),
+      onHold: [...this.onHold],
       evidence: [...this.evidence],
       receipts: [...this.receipts],
       intents: [...this.intents.values()],
@@ -559,12 +550,14 @@ export class ReferenceService {
       rights: this.rights.exportRights(),
       trades: this.trades.toJSON(),
       budgets: this.budgets.toJSON(),
-    };
+    });
   }
 
-  loadJSON(raw: {
+  loadJSON(snapshot: {
     objects: ObjectRecord[];
     versions: Array<[string, VersionRecord[]]>;
+    /** Absent in snapshots written before suspensions were tracked. */
+    onHold?: string[];
     evidence: Array<[string, unknown]>;
     receipts: Array<[string, StoredReceipt]>;
     intents: IntentRecord[];
@@ -580,8 +573,10 @@ export class ReferenceService {
     trades: Parameters<TradeBook["loadJSON"]>[0];
     budgets: Parameters<BudgetLedger["loadJSON"]>[0];
   }): void {
+    const raw = structuredClone(snapshot);
     this.objects.clear();
     this.versions.clear();
+    this.onHold.clear();
     this.evidence.clear();
     this.receipts.clear();
     this.intents.clear();
@@ -595,6 +590,7 @@ export class ReferenceService {
     this.notedProofs.clear();
     for (const object of raw.objects) this.objects.set(object.objectId, object);
     for (const [objectId, versions] of raw.versions) this.versions.set(objectId, new Map(versions.map((version) => [version.bindingVersion, version])));
+    for (const objectId of raw.onHold ?? []) this.onHold.add(objectId);
     for (const [id, value] of raw.evidence) this.evidence.set(id, value);
     for (const [id, value] of raw.receipts) this.receipts.set(id, value);
     for (const intent of raw.intents) this.intents.set(intent.intentId, intent);
@@ -682,6 +678,7 @@ export class ReferenceService {
     if (request.schemaId !== schemaId) throw new ProtocolError("SCHEMA_INVALID", "request schemaId does not match the called interface");
     validateBySchemaId(schemaId, request);
     if (signed.audience !== this.audience) throw new ProtocolError("AUDIENCE_MISMATCH");
+    if (signed.chainId !== this.chainId) throw new ProtocolError("SIGNING_DOMAIN_MISMATCH", `request is not signed for chain ${this.chainId}`);
     const envelope = buildSigningEnvelope({
       action,
       chainId: signed.chainId,
@@ -712,4 +709,23 @@ export class ReferenceService {
 function asStrings(value: unknown): string[] {
   if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) throw new ProtocolError("SCHEMA_INVALID", "expected strings");
   return value as string[];
+}
+
+/** The frozen request schema only says that `grant` is an object. */
+function asGrant(value: unknown) {
+  const grant = (value ?? {}) as Record<string, unknown>;
+  const { grantId, agent, cap, expiry } = grant;
+  if (typeof grantId !== "string" || !grantId || typeof agent !== "string" || !agent || typeof expiry !== "string" || !/^[0-9]{1,78}$/.test(String(cap))) {
+    throw new ProtocolError("SCHEMA_INVALID", "grant needs grantId, agent, cap and expiry");
+  }
+  return {
+    grantId,
+    agent,
+    tools: asStrings(grant.tools),
+    payees: asStrings(grant.payees),
+    assets: asStrings(grant.assets),
+    cap: BigInt(String(cap)),
+    expiry,
+    allowRedelegate: grant.allowRedelegate === true,
+  };
 }

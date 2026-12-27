@@ -10,7 +10,15 @@ TEMP="$(mktemp "$OUT/.rwaix-$STAMP.XXXXXXXX")"
 trap 'rm -f "$TEMP"' EXIT
 if [ -n "${DATABASE_URL:-}" ]; then
   FILE="$OUT/rwaix-$STAMP.sql"
-  pg_dump --dbname="$DATABASE_URL" --no-owner --file="$TEMP"
+  URL="$DATABASE_URL"
+  # Other users can read a command line but not the environment, so pass the password as PGPASSWORD.
+  if [[ "$URL" =~ ^([a-z]+://[^:/@]*):([^/@]*)@(.*)$ ]]; then
+    URL="${BASH_REMATCH[1]}@${BASH_REMATCH[3]}"
+    # Undo percent encoding: %40 becomes \x40, which printf %b turns into @.
+    PGPASSWORD="$(printf '%b' "$(printf '%s' "${BASH_REMATCH[2]}" | sed 's/\\/\\\\/g; s/%/\\x/g')")"
+    export PGPASSWORD
+  fi
+  pg_dump --dbname="$URL" --no-owner --file="$TEMP"
 else
   DIR="${DATA_DIR:-$ROOT/data/pglite}"
   if [ ! -d "$DIR" ]; then

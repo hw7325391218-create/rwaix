@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -203,9 +203,10 @@ export async function start(options?: { host?: string; port?: number; databaseUr
       const ext = file.slice(file.lastIndexOf("."));
       send(response, 200, body, types[ext] ?? "application/octet-stream", mode);
     } catch (error) {
-      if (error instanceof VcApiError && error.status === 413) {
-        response.setHeader("connection", "close");
-        send(response, 413, { error: "BODY_TOO_LARGE" }, undefined, mode);
+      if (error instanceof VcApiError) {
+        const tooLarge = error.status === 413;
+        if (tooLarge) response.setHeader("connection", "close");
+        send(response, error.status, { error: tooLarge ? "BODY_TOO_LARGE" : "BAD_REQUEST" }, undefined, mode);
         return;
       }
       send(response, 500, { error: "SERVER", message: "request failed" }, "application/json; charset=utf-8", mode);
@@ -251,7 +252,17 @@ export async function start(options?: { host?: string; port?: number; databaseUr
   return { server, host, port: bound, issuerDid, closed };
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+const script = process.argv[1];
+// Compare real paths, so that a path with a symlink in it, such as a "current" release, starts the server too.
+if (script && existsSync(script) && realpathSync(script) === fileURLToPath(import.meta.url)) {
   const started = await start();
   console.log(`RWAIX paper/test UI http://${started.host}:${started.port} (${started.issuerDid})`);
+  // Let open requests finish and close the database before a service manager resorts to SIGKILL.
+  const stop = () => {
+    started.server.close();
+    setTimeout(() => process.exit(1), 8_000).unref();
+    void started.closed.then(() => process.exit(0));
+  };
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
 }

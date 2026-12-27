@@ -1,13 +1,26 @@
 declare module "@digitalbazaar/vc" {
+  export interface VerificationResult {
+    verified: boolean;
+    error?: unknown;
+    results?: Array<{ verified: boolean; proof?: Record<string, unknown> }>;
+  }
+  export interface PresentationResult {
+    verified: boolean;
+    error?: unknown;
+    presentationResult?: VerificationResult;
+    credentialResults?: VerificationResult[];
+  }
   export function issue(options: Record<string, unknown>): Promise<Record<string, unknown>>;
-  export function verifyCredential(options: Record<string, unknown>): Promise<{ verified: boolean; error?: unknown }>;
-  export function verify(options: Record<string, unknown>): Promise<{ verified: boolean; error?: unknown }>;
+  export function verifyCredential(options: Record<string, unknown>): Promise<VerificationResult>;
+  export function verify(options: Record<string, unknown>): Promise<PresentationResult>;
   export function defaultDocumentLoader(url: string): Promise<{ contextUrl: null; documentUrl: string; document: unknown }>;
 }
 
 declare module "@digitalbazaar/data-integrity" {
   export class DataIntegrityProof {
     constructor(options: Record<string, unknown>);
+    proof?: Record<string, unknown>;
+    createProof(options: Record<string, unknown>): Promise<Record<string, unknown>>;
   }
 }
 

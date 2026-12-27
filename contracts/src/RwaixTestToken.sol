@@ -21,6 +21,7 @@ contract RwaixTestToken is Roles {
     error Insufficient();
 
     event Transfer(address indexed from, address indexed to, uint256 amount);
+    event Approval(address indexed owner, address indexed spender, uint256 amount);
 
     constructor(address admin) {
         if (block.chainid == 1) revert MainnetForbidden();
@@ -30,6 +31,7 @@ contract RwaixTestToken is Roles {
     }
 
     function mint(address to, uint256 amount) external onlyRole(MINTER) onlyNonMainnet whenNotPaused {
+        if (to == address(0)) revert ZeroAddress();
         if (totalSupply + amount > CAP) revert CapExceeded();
         totalSupply += amount;
         balanceOf[to] += amount;
@@ -38,6 +40,7 @@ contract RwaixTestToken is Roles {
 
     function approve(address spender, uint256 amount) external returns (bool) {
         allowance[msg.sender][spender] = amount;
+        emit Approval(msg.sender, spender, amount);
         return true;
     }
 
@@ -57,6 +60,7 @@ contract RwaixTestToken is Roles {
     }
 
     function _transfer(address from, address to, uint256 amount) internal {
+        if (to == address(0)) revert ZeroAddress();
         if (balanceOf[from] < amount) revert Insufficient();
         balanceOf[from] -= amount;
         balanceOf[to] += amount;

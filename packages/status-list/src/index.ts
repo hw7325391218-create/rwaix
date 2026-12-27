@@ -1,5 +1,5 @@
 import { gunzipSync, gzipSync } from "node:zlib";
-import { ProtocolError, signJws, verifyJws, type P256Key } from "@rwaix/protocol";
+import { ProtocolError, assertIso, signJws, verifyJws, type P256Key } from "@rwaix/protocol";
 
 /** W3C Bitstring Status List minimum length: 16KB, for herd privacy. */
 export const STATUS_LIST_BYTES = 16384;
@@ -58,7 +58,7 @@ export function encodeBitstring(bytes: Uint8Array): string {
 }
 
 export function decodeBitstring(encoded: string): Uint8Array {
-  if (encoded.length > MAX_LIST_BYTES * 2 || !/^u[A-Za-z0-9_-]+$/.test(encoded)) {
+  if (typeof encoded !== "string" || encoded.length > MAX_LIST_BYTES * 2 || !/^u[A-Za-z0-9_-]+$/.test(encoded)) {
     throw new ProtocolError("SCHEMA_INVALID", "invalid or oversized multibase base64url encodedList");
   }
   let raw: Buffer;
@@ -125,15 +125,14 @@ export function verifyStatusList(input: {
   }
   if (signer !== input.credential.issuer) throw new ProtocolError("SIGNATURE_INVALID", "status list issuer key");
   if (!input.trustedIssuers.includes(input.credential.issuer)) throw new ProtocolError("UNAUTHORIZED", "status list issuer is not trusted");
-  if (!input.credential.type.includes("BitstringStatusListCredential")) throw new ProtocolError("SCHEMA_INVALID", "status list type");
-  if (input.credential.credentialSubject.type !== "BitstringStatusList") throw new ProtocolError("SCHEMA_INVALID", "status list subject");
-  if (input.credential.credentialSubject.statusPurpose !== input.purpose) {
-    throw new ProtocolError("SCHEMA_INVALID", "status purpose does not match the list");
-  }
-  if (input.atTime < input.credential.validFrom || input.atTime > input.credential.validUntil) {
-    throw new ProtocolError("EXPIRED", "status list is outside its validity window");
-  }
-  const bytes = decodeBitstring(input.credential.credentialSubject.encodedList);
+  const { type, validFrom, validUntil, credentialSubject: subject } = input.credential;
+  if (!Array.isArray(type) || !type.includes("BitstringStatusListCredential")) throw new ProtocolError("SCHEMA_INVALID", "status list type");
+  if (subject?.type !== "BitstringStatusList") throw new ProtocolError("SCHEMA_INVALID", "status list subject");
+  if (subject.statusPurpose !== input.purpose) throw new ProtocolError("SCHEMA_INVALID", "status purpose does not match the list");
+  // A missing or malformed time would never compare as expired.
+  for (const time of [input.atTime, validFrom, validUntil]) assertIso(time);
+  if (input.atTime < validFrom || input.atTime > validUntil) throw new ProtocolError("EXPIRED", "status list is outside its validity window");
+  const bytes = decodeBitstring(subject.encodedList);
   const bit = getBit(bytes, input.index);
   if (bit === 0) return { bit, status: "ACTIVE" };
   return { bit, status: input.purpose === "revocation" ? "REVOKED" : "SUSPENDED" };

@@ -22,7 +22,7 @@ contract Deploy is Script {
         uint256 id = block.chainid;
         require(id == 31337 || id == 31338, "refusing non-local chain");
         address admin = msg.sender;
-        vm.startBroadcast();
+        vm.startBroadcast(admin);
         RwaixTestToken token = new RwaixTestToken(admin);
         if (id == 31337) {
             new Dcnft(admin);
@@ -37,7 +37,9 @@ contract Deploy is Script {
             EntryPoint4337 entry = new EntryPoint4337();
             new SimpleAccount(admin, address(entry), admin, uint64(block.timestamp + 365 days), bytes32(0));
         } else {
-            new RemoteMint(admin, token);
+            RemoteMint remote = new RemoteMint(admin, token);
+            // Every relay reverts without this role. The token itself refuses to mint on chain id 1.
+            token.grantRole(token.MINTER(), address(remote));
         }
         vm.stopBroadcast();
     }

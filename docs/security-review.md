@@ -8,7 +8,9 @@ Command:
 slither . --config-file contracts/slither.config.json --exclude-dependencies
 ```
 
-`contracts/lib` is filtered out. Foundry tests: `forge test --root contracts` (22 tests), including access control, a bounded pause, emergency pause, and a reentrancy attempt against `Lockbox`.
+`contracts/lib` is filtered out. Foundry tests: `forge test --root contracts` (27 tests), including access control, a bounded pause, emergency pause, and a reentrancy attempt against `Lockbox`.
+
+The local test contracts changed on 2026-12-28, after that Slither pass: `FeeModule`, `ObjectRegistry`, `RewardModule`, `TestBridge`, `RwaixTestToken`, `Dcnft`, and `Deploy.s.sol`. Slither 0.11.6 was run on both versions that day and reports the same 11 results for each, all Low or Informational. The two issuance contracts, `DeployIssuance.s.sol`, and `Roles` are unchanged. The changes are described in `OPUS_FINDINGS.md`.
 
 ## Fixes made in this pass
 

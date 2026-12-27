@@ -102,6 +102,9 @@ interface StoredTrade {
   portions: Map<string, { acceptanceId: string; quantity: bigint }>;
 }
 
+/** Events held for one stream while an earlier one is missing. */
+const MAX_HELD = 256;
+
 const DIMENSION: Record<string, string> = {
   COMMITTED: "COMMITMENT",
   DELIVERED: "FULFILLMENT",
@@ -137,16 +140,14 @@ export class TradeBook {
       throw new ProtocolError("SCHEMA_INVALID", "termsDigest does not match canonical terms");
     }
     this.checkExtensions(envelope);
-    for (const obligation of envelope.obligations) {
-      this.network.openObligation({
-        obligationId: obligation.obligationId,
-        tradeId: envelope.tradeId,
-        kind: obligation.kind,
-        assetId: obligation.assetId,
-        approved: BigInt(obligation.amount),
-        authorized: obligation.amount === "0" || obligation.kind === "NONE",
-      });
-    }
+    this.network.openObligations(envelope.obligations.map((obligation) => ({
+      obligationId: obligation.obligationId,
+      tradeId: envelope.tradeId,
+      kind: obligation.kind,
+      assetId: obligation.assetId,
+      approved: BigInt(obligation.amount),
+      authorized: obligation.amount === "0" || obligation.kind === "NONE",
+    })));
     this.trades.set(envelope.tradeId, {
       envelope,
       commitment: "NONE",
@@ -170,9 +171,8 @@ export class TradeBook {
       throw new ProtocolError("SCHEMA_INVALID", "obligationId is required");
     }
     const prior = this.events.get(event.eventId);
-    const comparable = this.withoutRecorded(event);
     if (prior) {
-      if (digestPrefixed(this.withoutRecorded(prior.stored)) !== digestPrefixed(comparable)) {
+      if (!sameEvent(prior.stored, event)) {
         throw new ProtocolError("IDEMPOTENCY_CONFLICT", "eventId is already bound to different content");
       }
       return prior.result;
@@ -184,12 +184,20 @@ export class TradeBook {
       if (event.sourceId !== trade.envelope.termsDigest) {
         throw new ProtocolError("STATE_CONFLICT", "commit must bind the same termsDigest");
       }
+    } else if (event.eventType === "DELIVERED") {
+      this.checkDelivery(event, trade);
     }
     const stream = this.stream(event.streamId);
     const sequence = BigInt(event.sequence);
     if (sequence < stream.next) throw new ProtocolError("STATE_CONFLICT", "sequence is behind the stream head");
     if (sequence > stream.next) {
-      this.held.set(this.heldKey(event.streamId, sequence), event);
+      if (sequence - stream.next > MAX_HELD) throw new ProtocolError("STATE_CONFLICT", "sequence is too far ahead of the stream head");
+      const key = this.heldKey(event.streamId, sequence);
+      const waiting = this.held.get(key);
+      if (waiting && !sameEvent(waiting, event)) {
+        throw new ProtocolError("STATE_CONFLICT", "another event is already held for this sequence");
+      }
+      this.held.set(key, event);
       return {
         status: "HELD_FOR_RECONCILE",
         eventId: event.eventId,
@@ -198,7 +206,9 @@ export class TradeBook {
         effectiveAt: event.effectiveAt,
       };
     }
-    return this.apply(event, trade, stream);
+    const result = this.apply(event, trade, stream);
+    this.applyHeld(event.streamId, stream);
+    return result;
   }
 
   accept(body: AcceptanceBody, signer: string): { acceptedQuantity: string; portionId: string } {
@@ -219,20 +229,21 @@ export class TradeBook {
     }
     const delivered = trade.delivered.get(body.obligationId) ?? 0n;
     const accepted = trade.accepted.get(body.obligationId) ?? 0n;
-    if (trade.envelope.profileId === "nft.trade" && (quantity <= 0n || quantity !== delivered)) {
+    if (quantity <= 0n) throw new ProtocolError("STATE_CONFLICT", "an acceptance needs a positive quantity");
+    if (trade.envelope.profileId === "nft.trade" && quantity !== delivered) {
       throw new ProtocolError("STATE_CONFLICT", "an indivisible NFT uses one full portion and does not invent a partial transfer");
     }
     if (accepted + quantity > delivered) throw new ProtocolError("OVERSPEND", "accepted quantity exceeds delivered quantity");
     trade.portions.set(body.portionId, { acceptanceId: body.acceptanceId, quantity });
     trade.accepted.set(body.obligationId, accepted + quantity);
-    if ((trade.accepted.get(body.obligationId) ?? 0n) >= delivered && delivered > 0n) trade.fulfillment = "FULFILLED";
-    else trade.fulfillment = "PARTIAL";
+    this.updateFulfillment(trade);
     return { acceptedQuantity: (trade.accepted.get(body.obligationId) ?? 0n).toString(), portionId: body.portionId };
   }
 
   dispute(body: DisputeBody, signer: string): { status: "OPEN" } {
     if (body.claimant !== signer) throw new ProtocolError("UNAUTHORIZED");
     const trade = this.must(body.tradeId);
+    if (!trade.envelope.parties.some((item) => item.partyId === signer)) throw new ProtocolError("UNAUTHORIZED", "claimant is not a party");
     if (this.disputes.has(body.disputeId)) throw new ProtocolError("STATE_CONFLICT", "dispute exists");
     this.disputes.set(body.disputeId, { ...body, status: "OPEN" });
     trade.dispute = "OPEN";
@@ -348,32 +359,55 @@ export class TradeBook {
       dispute: trade.dispute,
     };
     this.events.set(stored.eventId, { digest, stored, result });
-    const nextHeld = this.held.get(this.heldKey(stored.streamId, stream.next));
-    if (nextHeld) {
-      this.held.delete(this.heldKey(stored.streamId, stream.next));
-      this.apply(nextHeld, this.must(nextHeld.tradeId), stream);
-    }
     return result;
   }
 
+  /** Applies the events that were waiting for the one just applied. */
+  private applyHeld(streamId: string, stream: StreamState): void {
+    for (;;) {
+      const key = this.heldKey(streamId, stream.next);
+      const event = this.held.get(key);
+      if (!event) return;
+      this.held.delete(key);
+      try {
+        this.apply(event, this.must(event.tradeId), stream);
+      } catch (error) {
+        // The event before it stays applied. Its own sender gets the reason by submitting it again.
+        if (error instanceof ProtocolError) return;
+        throw error;
+      }
+    }
+  }
+
+  private checkDelivery(event: TradeEvent, trade: StoredTrade): void {
+    if (!event.obligationId || !event.quantity || BigInt(event.quantity) <= 0n) {
+      throw new ProtocolError("SCHEMA_INVALID", "delivery requires obligationId and a positive quantity");
+    }
+    if (!trade.envelope.obligations.some((item) => item.obligationId === event.obligationId)) {
+      throw new ProtocolError("NOT_FOUND", "delivered obligation is not part of the trade");
+    }
+    const providers = trade.envelope.parties.filter((party) => party.role === "PROVIDER");
+    const allowed = providers.length > 0 ? providers : trade.envelope.parties;
+    if (!allowed.some((party) => party.partyId === event.actor)) throw new ProtocolError("UNAUTHORIZED", "delivery requires the provider role");
+  }
+
+  /** FULFILLED means that everything delivered so far has been accepted. */
+  private updateFulfillment(trade: StoredTrade): void {
+    const complete = [...trade.delivered].every(([obligationId, quantity]) => (trade.accepted.get(obligationId) ?? 0n) >= quantity);
+    trade.fulfillment = trade.delivered.size === 0 ? "NONE" : complete ? "FULFILLED" : "PARTIAL";
+  }
+
   private effect(event: TradeEvent, trade: StoredTrade): void {
-    const dimension = event.dimension ?? DIMENSION[event.eventType] ?? "COMMITMENT";
+    // Payment facts must not be rewritten as fulfillment or dispute resolution, so only these two types have an effect.
     if (event.eventType === "COMMITTED") {
       trade.commits.add(event.actor);
       const needed = trade.envelope.parties.filter((party) => party.role === "CUSTOMER" || party.role === "PROVIDER");
       const required = needed.length > 0 ? needed : trade.envelope.parties;
       if (required.every((party) => trade.commits.has(party.partyId))) trade.commitment = "COMMITTED";
-    } else if (event.eventType === "DELIVERED") {
-      if (!event.obligationId || !event.quantity) throw new ProtocolError("SCHEMA_INVALID", "delivery requires obligationId and quantity");
+    } else if (event.eventType === "DELIVERED" && event.obligationId && event.quantity) {
       const next = (trade.delivered.get(event.obligationId) ?? 0n) + BigInt(event.quantity);
       trade.delivered.set(event.obligationId, next);
-      if (trade.fulfillment !== "FULFILLED") trade.fulfillment = "PARTIAL";
-    } else if (event.eventType === "REORGED") {
-      event.inclusion = "REORGED";
-    }
-    if (dimension === "PAYMENT_EXECUTION" || dimension === "FUNDS") {
-      // Payment facts must not be rewritten as fulfillment or dispute resolution.
-      return;
+      this.updateFulfillment(trade);
     }
   }
 
@@ -409,10 +443,9 @@ export class TradeBook {
     if (!trade) throw new ProtocolError("NOT_FOUND", tradeId);
     return trade;
   }
+}
 
-  private withoutRecorded(event: TradeEvent): Omit<TradeEvent, "recordedAt"> {
-    const copy = { ...event };
-    delete copy.recordedAt;
-    return copy;
-  }
+/** The service sets recordedAt, so a retry may carry another value. */
+function sameEvent(a: TradeEvent, b: TradeEvent): boolean {
+  return digestPrefixed({ ...a, recordedAt: null }) === digestPrefixed({ ...b, recordedAt: null });
 }

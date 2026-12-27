@@ -38,7 +38,12 @@ export async function readRequestBody(request: IncomingMessage): Promise<string>
     if (size > MAX_BODY_BYTES) tooLarge();
     chunks.push(chunk);
   }
-  return Buffer.concat(chunks, size).toString("utf8");
+  try {
+    // Lenient decoding would replace bad bytes, and the API would then sign text the client never sent.
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks, size));
+  } catch {
+    throw new VcApiError(400, "request body is not valid UTF-8");
+  }
 }
 
 async function readJson(request: IncomingMessage): Promise<unknown> {
@@ -109,9 +114,9 @@ export async function startVcApi(options?: { host?: string; port?: number }): Pr
   const port = options?.port ?? Number(process.env.VC_API_PORT ?? 0);
   const issuers = await loadIssuers();
   const server = createServer({ headersTimeout: 15_000, requestTimeout: 60_000 }, (request, response) => {
-    void handleVcApi(request, response).then((handled) => {
+    handleVcApi(request, response).then((handled) => {
       if (!handled) send(response, 404, { verified: false, errors: ["not found"] });
-    });
+    }).catch(() => { response.destroy(); });
   });
   server.listen(port, host);
   await once(server, "listening");

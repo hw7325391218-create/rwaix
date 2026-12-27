@@ -137,3 +137,37 @@ test("native mint and bridge lock reject negative amounts without changing suppl
   assert.equal(book.circulating, 10n);
   assert.equal(book.economicOutstanding(), 10n);
 });
+
+test("a settled payment cannot return to an earlier state or release its coverage", () => {
+  const book = ledger();
+  const conflict = { name: "ProtocolError", code: "STATE_CONFLICT" };
+  book.reserve({ obligationId: "fee-1", paymentAttemptId: "a1", assetId: "RWAIX_TEST", amount: 60n });
+  book.confirmExecution("a1");
+  assert.throws(() => book.confirmFailed("a1"), conflict);
+  book.attribute("a1");
+  assert.throws(() => book.markUnknown("a1"), conflict);
+  book.discharge("a1");
+  book.confirmExecution("a1");
+  assert.throws(() => book.confirmFailed("a1"), conflict);
+  assert.throws(() => book.markUnknown("a1"), conflict);
+  const attempt = book.attempts.get("a1");
+  assert.deepEqual([attempt?.outcome, attempt?.fundsReceiptState, attempt?.dischargeState], ["CONFIRMED_EXECUTION", "ATTRIBUTED", "DISCHARGED"]);
+  assert.equal(book.coverage("fee-1"), 60n);
+});
+
+test("obligations, quotes and bonds reject negative amounts and open together or not at all", () => {
+  const book = ledger();
+  const invalid = { name: "ProtocolError", code: "SCHEMA_INVALID" };
+  const account = { tradeId: "t2", kind: "SERVICE" as const, assetId: "USD_TEST", approved: 1n, authorized: true };
+  assert.throws(() => book.openObligation({ ...account, obligationId: "o-1", approved: -1n }), invalid);
+  for (const last of ["fee-1", "o-1"]) {
+    assert.throws(() => book.openObligations([{ ...account, obligationId: "o-1" }, { ...account, obligationId: last }]), { name: "ProtocolError", code: "STATE_CONFLICT" });
+    assert.equal(book.obligations.has("o-1"), false);
+  }
+  assert.throws(() => book.acceptQuote(quote({ settledAmount: -1n }), "2026-10-11T00:00:00Z"), invalid);
+  assert.throws(() => book.acceptQuote(quote({ expiry: "never" }), "2026-10-11T00:00:00Z"), invalid);
+  book.acceptQuote(quote(), "2026-10-11T00:00:00Z");
+  assert.throws(() => book.reserveQuote("q1", "a1", -1n, "2026-10-11T00:00:00Z"), invalid);
+  assert.throws(() => book.lockBond({ bondId: "b1", subject: "node-1", assetId: "RWAIX_TEST", lockedAmount: -5n, state: "PROPOSED" }), invalid);
+  assert.deepEqual([book.attempts.size, book.bonds.size], [0, 0]);
+});

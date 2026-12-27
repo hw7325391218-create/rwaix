@@ -130,7 +130,8 @@ contract FeeModule is Roles {
         Attempt storage attempt = attempts[attemptId];
         if (!attempt.exists) revert NotFound();
         if (attempt.outcome == Outcome.Unknown || obligations[attempt.obligationId].hasUnknown) revert OutcomeUnknown();
-        if (attempt.outcome == Outcome.Confirmed) revert StateConflict();
+        // Failing an attempt twice would release coverage that belongs to another attempt.
+        if (attempt.outcome != Outcome.Reserved) revert StateConflict();
         obligations[attempt.obligationId].covered -= attempt.amount;
         attempt.outcome = Outcome.Failed;
         emit OutcomeChanged(attemptId, Outcome.Failed);

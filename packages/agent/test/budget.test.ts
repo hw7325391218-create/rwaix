@@ -51,3 +51,22 @@ test("invalid delegations leave the parent budget and existing grants untouched"
   assert.deepEqual(book.view(child.grantId), original);
   assert.equal(book.used(parent.grantId), 40n);
 });
+
+test("grants need a real expiry and freezing one stops everything delegated from it", () => {
+  const book = new BudgetLedger();
+  const scope = { tools: ["render"], payees: ["provider"], assets: ["USD_TEST"], allowRedelegate: true };
+  const spend = { tool: "render", payee: "provider", asset: "USD_TEST", amount: 1n, now: "2026-10-11T00:00:00Z" };
+  for (const expiry of ["undefined", "", "2026-02-30T00:00:00Z"]) {
+    assert.throws(() => book.open({ ...scope, grantId: "g1", controller: "org", agent: "a1", cap: 9n, expiry }), { code: "SCHEMA_INVALID" });
+  }
+  book.open({ ...scope, grantId: "g1", controller: "org", agent: "a1", cap: 9n, expiry: "2026-12-01T00:00:00Z" });
+  assert.throws(() => book.delegate("g1", { ...scope, grantId: "g2", agent: "a2", cap: 5n, expiry: "" }), { code: "SCHEMA_INVALID" });
+  book.delegate("g1", { ...scope, grantId: "g2", agent: "a2", cap: 5n, expiry: "2026-12-01T00:00:00Z" });
+  book.delegate("g2", { ...scope, grantId: "g3", agent: "a3", cap: 3n, expiry: "2026-12-01T00:00:00Z" });
+  book.reserve({ ...spend, grantId: "g3", opId: "before" });
+  book.freeze("g1", "org");
+  assert.throws(() => book.reserve({ ...spend, grantId: "g3", opId: "after" }), { code: "STATE_CONFLICT" });
+  assert.throws(() => book.delegate("g3", { ...scope, grantId: "g4", agent: "a4", cap: 1n, expiry: "2026-12-01T00:00:00Z" }), { code: "STATE_CONFLICT" });
+  book.confirm("before");
+  assert.equal(book.used("g3"), 1n);
+});

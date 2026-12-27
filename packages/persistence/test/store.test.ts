@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ManualClock, digestPrefixed, keyFromSeed, signRequest } from "@rwaix/protocol";
 import { ReferenceService } from "@rwaix/sdk";
-import { journalLength, loadDocument, openPglite, saveDocument } from "../src/index.js";
+import { journalLength, loadDocument, openPglite, openPostgres, saveDocument } from "../src/index.js";
 
 test("a failed journal entry rolls back both document inserts and updates", async (t) => {
   const sql = await openPglite();
@@ -24,6 +27,37 @@ test("a failed journal entry rolls back both document inserts and updates", asyn
     { recorded_at: now, action: "create", doc_id: "existing", body: { version: 1 } },
     { recorded_at: now, action: "update", doc_id: "existing", body: { version: 2 } },
   ]);
+});
+
+test("a lost idle Postgres connection does not end the process", async (t) => {
+  // The smallest server the driver accepts: it completes the login and answers every simple query.
+  const message = (type: string, body: Buffer) => {
+    const head = Buffer.alloc(5);
+    head.write(type);
+    head.writeInt32BE(body.length + 4, 1);
+    return Buffer.concat([head, body]);
+  };
+  const ready = message("Z", Buffer.from("I"));
+  const sockets: Socket[] = [];
+  const server = createServer((socket) => {
+    sockets.push(socket);
+    socket.once("data", () => {
+      socket.write(Buffer.concat([message("R", Buffer.alloc(4)), ready]));
+      socket.on("data", (data) => {
+        if (data[0] === "Q".charCodeAt(0)) socket.write(Buffer.concat([message("C", Buffer.from("OK\0")), ready]));
+      });
+    });
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const sql = await openPostgres(`postgres://test@127.0.0.1:${(server.address() as AddressInfo).port}/test`);
+  assert.equal(sockets.length, 1);
+  const logged = new Promise((resolve) => t.mock.method(console, "error", resolve));
+  sockets[0].destroy();
+  assert.equal(await logged, "Database connection lost");
+  await sql.exec("SELECT 1");
+  assert.equal(sockets.length, 2);
+  await sql.close();
 });
 
 test("postgres snapshot survives a new process directory", async () => {
@@ -72,4 +106,27 @@ test("postgres snapshot survives a new process directory", async () => {
   if (resolved.ok) assert.equal(resolved.value.objectId, "obj-persist");
   await again.close();
   await rm(dir, { recursive: true, force: true });
+});
+
+test("the backup script keeps the database password out of the process list", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "rwaix-backup-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  // Stands in for pg_dump: it writes what it was given into the dump.
+  await writeFile(join(directory, "pg_dump"), `#!/bin/sh
+for argument; do case "$argument" in --file=*) file="\${argument#--file=}";; esac; done
+printf '%s\\n' "$@" "password=$PGPASSWORD" > "$file"
+`, { mode: 0o755 });
+  const dump = async (url: string) => {
+    const { PGPASSWORD: _, ...inherited } = process.env;
+    const env = { ...inherited, PATH: `${directory}:${process.env.PATH}`, DATABASE_URL: url };
+    const run = spawnSync("bash", ["deploy/backup.sh", join(directory, "out")], { encoding: "utf8", env });
+    assert.equal(run.status, 0, run.stderr);
+    return (await readFile(run.stdout.trim(), "utf8")).split("\n");
+  };
+  const secret = await dump("postgres://user:p%40ss%25w%5Cn-1@127.0.0.1:5432/rwaix?sslmode=disable");
+  assert.equal(secret[0], "--dbname=postgres://user@127.0.0.1:5432/rwaix?sslmode=disable");
+  assert.equal(secret[3], "password=p@ss%w\\n-1");
+  const none = await dump("postgresql://user@127.0.0.1/rwaix");
+  assert.equal(none[0], "--dbname=postgresql://user@127.0.0.1/rwaix");
+  assert.equal(none[3], "password=");
 });

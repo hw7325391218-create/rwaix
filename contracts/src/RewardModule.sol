@@ -15,6 +15,7 @@ contract RewardModule is Roles {
     mapping(bytes32 => uint256) public budgetAllocated;
     mapping(bytes32 => bool) public usedKey;
     mapping(bytes32 => Claim) public claims;
+    mapping(bytes32 => address) public providerOf;
 
     error Overspend();
     error DuplicateReward();
@@ -45,12 +46,15 @@ contract RewardModule is Roles {
         usedKey[key] = true;
         budgetAllocated[period] += amount;
         claims[claimId] = Claim(amount, true, false);
+        providerOf[claimId] = provider;
         emit RewardApproved(claimId, amount);
     }
 
+    /// @notice Marks a reward as claimed. Only its provider or an approver can use up the claim.
     function claim(bytes32 claimId) external whenNotPaused {
         Claim storage stored = claims[claimId];
         if (!stored.exists) revert NotFound();
+        if (msg.sender != providerOf[claimId] && !hasRole[REWARD_APPROVER][msg.sender]) revert Unauthorized(REWARD_APPROVER);
         if (stored.claimed) revert DuplicateReward();
         stored.claimed = true;
         emit RewardClaimed(claimId);

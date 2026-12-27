@@ -6,6 +6,8 @@ This note describes what the reference implementation actually does when somethi
 
 `PAUSER` may pause a contract for at most 7 days (`Roles.MAX_PAUSE`). A zero duration or a longer duration reverts with `PauseDuration`. `unpause` clears the deadline. Pause does not migrate state and does not extend itself. The admin role is not the slasher and is not the bond releaser; those actions need their own roles.
 
+Suspending a single object is separate from pausing a contract. A controller can suspend and resume its own object. When someone else suspended it, only a registrar or status admin can end that, both in `ObjectRegistry` and in the reference service.
+
 ## Reorg and finality
 
 `FinalityGate.consume` succeeds only for `Final`.
@@ -13,12 +15,13 @@ This note describes what the reference implementation actually does when somethi
 - `Included` reverts `FinalityNotReached`. The off-chain executor returns `FINALITY_NOT_REACHED` and does not mark the intent executed.
 - `Reorged` reverts `Reorged`. The service returns `CHAIN_EVENT_REORGED` and keeps the fee reservation.
 - Only `Final` confirms execution.
+- A notice that arrives late is reported the same way but does not change an intent that is already `EXECUTED` or `FAILED_CONFIRMED`. An intent in `OUTCOME_UNKNOWN` stays unknown, so a reorg notice cannot turn it into a second payment.
 
 Re-checking means setting inclusion again after the local chain reports a new status. This reference does not subscribe to a live chain.
 
 ## Unknown payment
 
-`OUTCOME_UNKNOWN` stays inside coverage. `confirmFailed` on that attempt is rejected. A later reserve on the same obligation is rejected with `OUTCOME_UNKNOWN` before any asset mismatch is reported, so a second asset cannot slip past an unresolved attempt. Historical quote consumption is not rewritten when a price moves (`PRICE_DEVIATION`).
+`OUTCOME_UNKNOWN` stays inside coverage. `confirmFailed` on that attempt is rejected. It is also rejected once the attempt is confirmed, and repeating it for a failed attempt does not release coverage twice. A later reserve on the same obligation is rejected with `OUTCOME_UNKNOWN` before any asset mismatch is reported, so a second asset cannot slip past an unresolved attempt. Historical quote consumption is not rewritten when a price moves (`PRICE_DEVIATION`).
 
 An operator of this reference resolves that by recording a later attributed or failed outcome through the ledger API that the attempt's state allows. There is no background sweeper that guesses.
 

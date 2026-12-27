@@ -33,7 +33,7 @@ export interface IssuedReceipt {
   proof: string;
 }
 
-export function issueReceipt(input: EvaluationInput, verifier: P256Key): IssuedReceipt {
+function evaluate(input: EvaluationInput, verifierRef: string): Omit<IssuedReceipt, "proof"> {
   const evaluated = evaluatePolicy(input);
   if (!evaluated.ok) throw new ProtocolError(evaluated.error, evaluated.message);
   const decision = evaluated.decision;
@@ -53,9 +53,14 @@ export function issueReceipt(input: EvaluationInput, verifier: P256Key): IssuedR
     predicateResults: decision.predicateResults,
     decision: decision.decision,
     reasonCodes: decision.reasonCodes,
-    verifierRef: verifier.publicRef,
+    verifierRef,
   };
-  return { decision, receipt, proof: signJws(verifier, receipt) };
+  return { decision, receipt };
+}
+
+export function issueReceipt(input: EvaluationInput, verifier: P256Key): IssuedReceipt {
+  const evaluated = evaluate(input, verifier.publicRef);
+  return { ...evaluated, proof: signJws(verifier, evaluated.receipt) };
 }
 
 export interface ReceiptCheck {
@@ -79,14 +84,10 @@ export function verifyReceipt(input: {
     throw new ProtocolError("POLICY_DIGEST_MISMATCH", "receipt is pinned to a different policy digest");
   }
   if (!input.replay) return { signer, policyDigest: input.receipt.policyDigest, replayed: false };
-  const replayed = evaluatePolicy(input.replay);
-  if (!replayed.ok) throw new ProtocolError(replayed.error, replayed.message);
-  const same =
-    replayed.decision.decision === input.receipt.decision &&
-    canonicalStringify(replayed.decision.reasonCodes) === canonicalStringify(input.receipt.reasonCodes) &&
-    canonicalStringify(replayed.decision.predicateResults) === canonicalStringify(input.receipt.predicateResults) &&
-    replayed.decision.ruleSetDigest === input.receipt.policyDigest &&
-    replayed.decision.decisionId === input.receipt.decisionRef;
-  if (!same) throw new ProtocolError("DECISION_MISMATCH", "independent replay did not reproduce the receipt");
+  // The whole receipt, so that its version, validity and evidence claims are checked as well as its decision.
+  const replayed = evaluate(input.replay, input.receipt.verifierRef).receipt;
+  if (canonicalStringify(replayed) !== canonicalStringify(input.receipt)) {
+    throw new ProtocolError("DECISION_MISMATCH", "independent replay did not reproduce the receipt");
+  }
   return { signer, policyDigest: input.receipt.policyDigest, replayed: true };
 }

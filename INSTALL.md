@@ -83,11 +83,11 @@ export RWAIX_FINALITY_DEPTH=64
 pnpm start
 ```
 
-`GET /api/network` reports `mainnet: true` and does not return the RPC path or API key. The UI shows a `MAINNET` banner. `GET /api/network/verify` reads `eth_chainId`, code, `issuanceEnabled`, and `totalSupply`. The indexer stores block hashes only when the RPC chain id is 1.
+`GET /api/network` reports `mainnet: true` and does not return the RPC path or API key. The UI shows a `MAINNET` banner. `GET /api/network/verify` reads `eth_chainId`, code, `issuanceEnabled`, and the token's `totalSupply`. The indexer stores block hashes only when the RPC chain id is 1.
 
 ### Browser path on mainnet
 
-Start the API with `RWAIX_MAINNET_OPT_IN=1` and `RWAIX_NETWORK=mainnet` only if the indexer should follow mainnet. You can also leave `RWAIX_NETWORK=local` while the opt-in flag is set, open `/deploy.html`, press `mainnet`, type `MAINNET`, connect the injected wallet, estimate gas, tick the acknowledgement, and press the sign button. The wallet switches to chain id `1` and shows two creation transactions. Reject them in the wallet if the gas or the bytecode is not what you expect. The page has no private-key field.
+Start the API with `RWAIX_MAINNET_OPT_IN=1` and `RWAIX_NETWORK=mainnet` only if the indexer should follow mainnet. You can also leave `RWAIX_NETWORK=local` while the opt-in flag is set, open `/deploy.html`, press `mainnet`, type `MAINNET`, connect the injected wallet, estimate gas, tick the acknowledgement, and press the sign button. The wallet switches to chain id `1` and shows two creation transactions. Reject them in the wallet if the gas or the bytecode is not what you expect. If the wallet's account or network changes on the way, the page discards the estimate and the confirmation, and you start again from the estimate. The page has no private-key field.
 
 ## Sepolia
 

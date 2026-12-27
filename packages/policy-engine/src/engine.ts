@@ -1,6 +1,7 @@
 import {
   ENGINE_VERSION,
   ProtocolError,
+  assertIso,
   digestPrefixed,
   secondsBetween,
 } from "@rwaix/protocol";
@@ -228,10 +229,18 @@ function evalRule(
     }
     case "statusNotIn": {
       const forbidden = new Set(asStringArray(params.forbidden, "forbidden"));
-      if (!context.subjectRef) return indet(id, predicate, "STATUS_UNAVAILABLE");
-      const entry = statusSnapshot.entries.find((item) => item.subjectRef === context.subjectRef);
-      if (!entry) return indet(id, predicate, "STATUS_UNAVAILABLE");
-      if (!forbidden.has(entry.status)) return pass(id, predicate);
+      const entries = statusSnapshot.entries.filter((item) => item.subjectRef === context.subjectRef);
+      if (!context.subjectRef || entries.length === 0) return indet(id, predicate, "STATUS_UNAVAILABLE");
+      // A subject listed twice must not pass on its better entry.
+      const entry = entries.find((item) => forbidden.has(item.status));
+      if (!entry) {
+        for (const { validUntil } of entries) {
+          if (validUntil === undefined) continue;
+          assertIso(validUntil);
+          if (evaluationTime > validUntil) return indet(id, predicate, "STATUS_UNAVAILABLE");
+        }
+        return pass(id, predicate);
+      }
       if (entry.status === "REVOKED") return deny(id, predicate, "STATUS_REVOKED");
       if (entry.status === "SUSPENDED") return deny(id, predicate, "STATUS_SUSPENDED");
       if (entry.status === "EXPIRED") return deny(id, predicate, "STATUS_EXPIRED");
@@ -307,6 +316,8 @@ export function evaluatePolicy(input: EvaluationInput): EngineResult {
     if (!Number.isSafeInteger(input.startedAtMs) || !Number.isSafeInteger(input.nowMs) || input.nowMs < input.startedAtMs) {
       throw new ProtocolError("SCHEMA_INVALID", "evaluation clock inputs are inconsistent");
     }
+    assertIso(input.evaluationTime);
+    assertIso(input.context.deadline);
     if (input.nowMs - input.startedAtMs > input.policy.budget.timeoutMs) {
       throw new ProtocolError("TIMEOUT", "policy evaluation exceeded timeoutMs");
     }

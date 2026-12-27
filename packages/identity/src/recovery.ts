@@ -18,6 +18,8 @@ interface RecoveryRequest {
   executeAfter: string;
   status: "PENDING" | "FROZEN" | "EXECUTED" | "CANCELLED";
   notices: string[];
+  /** The controller the guardians agreed to replace. A request does not outlive it. */
+  controllerVersion: number;
 }
 
 /**
@@ -40,9 +42,10 @@ export class AccountRecovery {
       throw new ProtocolError("SCHEMA_INVALID", "recovery delay");
     }
     if (new Set(policy.guardians).size !== policy.guardians.length) throw new ProtocolError("SCHEMA_INVALID", "duplicate guardian");
+    if (this.policies.has(policy.accountId)) throw new ProtocolError("STATE_CONFLICT", "recovery policy exists");
     const stored: RecoveryPolicy = { ...policy, guardians: [...policy.guardians], controllerVersion: 1 };
     this.policies.set(policy.accountId, stored);
-    return stored;
+    return structuredClone(stored);
   }
 
   revokeCredential(credentialId: string): void {
@@ -67,9 +70,10 @@ export class AccountRecovery {
       executeAfter: addSeconds(requestedAt, policy.delaySeconds),
       status: "PENDING",
       notices: [`notice:${policy.controller}:${requestedAt}`],
+      controllerVersion: policy.controllerVersion,
     };
     this.requests.set(requestId, request);
-    return request;
+    return structuredClone(request);
   }
 
   approve(requestId: string, guardian: string): RecoveryRequest {
@@ -78,17 +82,19 @@ export class AccountRecovery {
     const policy = this.must(request.accountId);
     if (!policy.guardians.includes(guardian)) throw new ProtocolError("UNAUTHORIZED", "not a guardian");
     if (!request.approvals.includes(guardian)) request.approvals.push(guardian);
-    return request;
+    return structuredClone(request);
   }
 
   freeze(requestId: string, actor: string): RecoveryRequest {
     const request = this.mustRequest(requestId);
     const policy = this.must(request.accountId);
     if (actor !== policy.controller && !policy.guardians.includes(actor)) throw new ProtocolError("UNAUTHORIZED");
-    if (request.status === "EXECUTED") throw new ProtocolError("STATE_CONFLICT", "executed recovery cannot be frozen");
+    if (request.status === "EXECUTED" || request.status === "CANCELLED") {
+      throw new ProtocolError("STATE_CONFLICT", `${request.status.toLowerCase()} recovery cannot be frozen`);
+    }
     request.status = "FROZEN";
     request.notices.push(`frozen:${actor}:${this.clock.now()}`);
-    return request;
+    return structuredClone(request);
   }
 
   removeGuardian(accountId: string, guardian: string, controller: string): RecoveryPolicy {
@@ -102,7 +108,7 @@ export class AccountRecovery {
         request.approvals = request.approvals.filter((item) => item !== guardian);
       }
     }
-    return policy;
+    return structuredClone(policy);
   }
 
   execute(requestId: string): { controller: string; previousController: string; controllerVersion: number; assetsMoved: false; credentialsRestored: false } {
@@ -110,6 +116,7 @@ export class AccountRecovery {
     if (request.status === "FROZEN") throw new ProtocolError("STATE_CONFLICT", "recovery is frozen");
     if (request.status !== "PENDING") throw new ProtocolError("STATE_CONFLICT", request.status);
     const policy = this.must(request.accountId);
+    if (request.controllerVersion !== policy.controllerVersion) throw new ProtocolError("STATE_CONFLICT", "recovery request predates the current controller");
     const approvals = request.approvals.filter((item) => policy.guardians.includes(item));
     if (approvals.length < policy.threshold) throw new ProtocolError("UNAUTHORIZED", "threshold not met");
     if (this.clock.now() < request.executeAfter) throw new ProtocolError("STATE_CONFLICT", "recovery delay has not elapsed");
@@ -117,6 +124,12 @@ export class AccountRecovery {
     policy.controller = request.proposedController;
     policy.controllerVersion += 1;
     request.status = "EXECUTED";
+    for (const other of this.requests.values()) {
+      if (other.accountId === request.accountId && other.status === "PENDING") {
+        other.status = "CANCELLED";
+        other.notices.push(`cancelled:${request.requestId}:${this.clock.now()}`);
+      }
+    }
     return {
       controller: policy.controller,
       previousController,
@@ -127,7 +140,7 @@ export class AccountRecovery {
   }
 
   view(accountId: string): RecoveryPolicy {
-    return this.must(accountId);
+    return structuredClone(this.must(accountId));
   }
 
   private must(accountId: string): RecoveryPolicy {

@@ -9,6 +9,6 @@
     "@rwaix/adapter-compute": "workspace:*",
     "@rwaix/protocol": "workspace:*",
     "@rwaix/sdk": "workspace:*",
-    "snarkjs": "0.7.5"
+    "snarkjs": "0.7.6"
   }
 }

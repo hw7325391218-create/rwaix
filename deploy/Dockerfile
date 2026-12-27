@@ -17,4 +17,5 @@ ENV BIND_HOST=0.0.0.0
 ENV PORT=8787
 ENV PAPER_TEST_ONLY=1
 EXPOSE 8787
-CMD ["pnpm", "exec", "tsx", "packages/server/src/main.ts"]
+# Run node directly, without pnpm in between, so that SIGTERM reaches the server's shutdown handler.
+CMD ["node", "--import", "tsx", "packages/server/src/main.ts"]

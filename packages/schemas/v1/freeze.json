@@ -1,5 +1,5 @@
 {
-  "schemaRelease": "1.0.0",
+  "schemaRelease": "1.1.0",
   "frozen": true,
   "files": {
     "acceptance-record.schema.json": "sha256:c38bf8faa86d324dbb22343567d45da55573273b6729ee866d4465d1269f4c80",

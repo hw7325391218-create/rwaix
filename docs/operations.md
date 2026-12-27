@@ -109,7 +109,7 @@ location /vc-api/ {
 }
 ```
 
-`/app/` with a trailing slash on `proxy_pass` strips the prefix, so `https://example.com/app/` is the UI and `https://example.com/app/did.json` is the DID document. For that layout set `DID_AUTHORITY=example.com:app`. The home page still requests absolute `/app.css`, `/app.js`, and `/api/`. The link to the deploy page is relative (`deploy.html`), and `deploy.js` is relative to that page, so `https://example.com/app/deploy.html` and `https://example.com/app/deploy.js` are covered by `location /app/`. A host-level DID (`DID_AUTHORITY=example.com`, id `did:web:example.com`) needs `location /.well-known/did.json` proxied to `http://127.0.0.1:8787/.well-known/did.json`. The installer Caddy path is separate and still listens only on `127.0.0.1`.
+`/app/` with a trailing slash on `proxy_pass` strips the prefix, so `https://example.com/app/` is the UI and `https://example.com/app/did.json` is the DID document. For that layout set `DID_AUTHORITY=example.com:app`. The home page still requests absolute `/app.css`, `/app.js`, and `/api/`. The link to the deploy page is relative (`deploy.html`), and its scripts `deploy.js` and `wallet-guard.js` are relative to that page, so `https://example.com/app/deploy.html` and both scripts are covered by `location /app/`. A host-level DID (`DID_AUTHORITY=example.com`, id `did:web:example.com`) needs `location /.well-known/did.json` proxied to `http://127.0.0.1:8787/.well-known/did.json`. The installer Caddy path is separate and still listens only on `127.0.0.1`.
 
 ## Health and metrics
 
@@ -121,7 +121,11 @@ deploy/healthcheck.sh http://127.0.0.1:8787
 
 ## Indexer
 
-`ChainIndexer` stores every seen block hash. An operation moves `COMMITTED` → `INCLUDED` → `FINAL` after `finalityDepth` confirmations counted from the inclusion block, or to `REORGED` when that hash leaves the canonical chain. The old hash row stays, with `canonical = false`. The API polls chain A when `CHAIN_A_RPC` is set. Unit tests use an in-process fake chain, not Anvil.
+`ChainIndexer` stores every seen block hash. An operation moves `COMMITTED` → `INCLUDED` → `FINAL` after `finalityDepth` confirmations counted from the inclusion block, or to `REORGED` when that hash leaves the canonical chain. The old hash row stays, with `canonical = false`.
+
+A poll continues from the newest stored block that is still on the chain and compares parent hashes on the way. It reads at most the newest 128 blocks, so the first poll of an existing chain, or one after a long stop, leaves older blocks out of the store. An operation in such a block is checked against the node directly before it becomes `FINAL`. A node that reports a lower head than before is not treated as a reorg. If a poll stops part-way, the next one completes it.
+
+The API polls chain A when `CHAIN_A_RPC` is set. Unit tests use an in-process fake chain, not Anvil.
 
 ## Backups
 
@@ -129,15 +133,17 @@ deploy/healthcheck.sh http://127.0.0.1:8787
 DATABASE_URL="postgres://${POSTGRES_USER:-rwaix}:${POSTGRES_PASSWORD:-rwaix}@127.0.0.1:5432/${POSTGRES_DB:-rwaix}" deploy/backup.sh
 ```
 
+The script takes the password out of the URL and passes it to `pg_dump` in the environment, so other users of the host cannot read it in the process list. That covers `postgres://user:password@host/db`, not a `?password=` parameter.
+
 Without `DATABASE_URL`, stop the API before archiving the PGlite directory. The script publishes the archive or dump only after the write succeeds. Restore a Postgres dump with `psql`. For PGlite, keep the API stopped, preserve the old directory separately and unpack the archive into the parent of `DATA_DIR` (default `data/`). A restore brings back the journal.
 
 ## Account recovery
 
-The recovery flow is in `@rwaix/identity`. A guardian can propose recovery. Execution requires the current threshold of approvals and waits out the delay. The controller or a guardian can freeze a proposal. Removing a guardian drops that guardian's approval. Removing the last guardian leaves recovery unavailable. Execution rotates the controller version. `assetsMoved` and `credentialsRestored` stay false. Revoked credential ids stay revoked.
+The recovery flow is in `@rwaix/identity`. A guardian can propose recovery. Execution requires the current threshold of approvals and waits out the delay. The controller or a guardian can freeze a proposal. Removing a guardian drops that guardian's approval. Removing the last guardian leaves recovery unavailable. Execution rotates the controller version. That cancels the account's other pending requests, because a request only applies to the controller it was made for. An account keeps one policy: registering a second one is `STATE_CONFLICT`. `assetsMoved` and `credentialsRestored` stay false. Revoked credential ids stay revoked.
 
 ## Bridge and 4337
 
-`forge test --root contracts` checks the lock/mint pair and the local entrypoint. Replay of a message id reverts. The bridge test grants mint authority to the remote contract explicitly. The Compose deployment omits that grant, so deployment alone cannot relay mints. There is no long-running relayer or light client. The local entrypoint checks session expiry and a scope label. The label does not constrain the call target, value or data. Use disposable local accounts only.
+`forge test --root contracts` checks the lock/mint pair and the local entrypoint. One lock mints once: a second relay of the same source chain and lock id reverts, also with another recipient or amount. `Deploy.s.sol` grants `MINTER` on the chain `31338` test token to the remote contract, and only the deployer holds the bridge role that can relay. There is no long-running relayer or light client. The local entrypoint checks session expiry and a scope label. The label does not constrain the call target, value or data. Use disposable local accounts only.
 
 ## What to do when something is wrong
 
@@ -154,7 +160,7 @@ export RWAIX_MAINNET_OPT_IN=1
 export RWAIX_MAINNET_CONFIRMATION=MAINNET
 ```
 
-`GET /api/network` returns the network name, chain id, redacted RPC host, and `signsOnBehalf: false`. It does not return a URL path or API key. `GET /api/network/verify` calls `issuanceEnabled` and `totalSupply` on the configured addresses. The UI shows a `MAINNET` banner when the server network is mainnet. The deploy page has its own local / sepolia / mainnet switch and starts on local.
+`GET /api/network` returns the network name, chain id, redacted RPC host, and `signsOnBehalf: false`. It does not return a URL path or API key. `GET /api/network/verify` calls `issuanceEnabled` on both configured addresses and `totalSupply` on the token. The `DCNFT` shell has no supply getter. The UI shows a `MAINNET` banner when the server network is mainnet. The deploy page has its own local / sepolia / mainnet switch and starts on local.
 
 ## Mainnet deployment steps
 
@@ -188,7 +194,7 @@ Expect supply `0` and issuance `false`. Do not call `enableIssuance` and do not 
 
 Sepolia uses the same script with `RWAIX_NETWORK=sepolia`, chain id `11155111`, and the word `DEPLOY` only. No funded Sepolia key is stored here, so a live Sepolia deployment is not executed by this repository. A local mainnet fork is `RWAIX_FORK_RPC_URL=... contracts/script/fork-dry-run.sh`. That fork binds `127.0.0.1` and is not a mainnet broadcast.
 
-The browser page is `http://127.0.0.1:8787/deploy.html`. Select the network, connect an injected wallet, estimate gas, tick the no-mint acknowledgement, and let the wallet sign. Mainnet also requires the server opt-in flag and the typed word `MAINNET`. The page never asks for a private key.
+The browser page is `http://127.0.0.1:8787/deploy.html`. Select the network, connect an injected wallet, estimate gas, tick the no-mint acknowledgement, and let the wallet sign. Mainnet also requires the server opt-in flag and the typed word `MAINNET`. The page checks the wallet's account and network before the estimate, after it, and before each of the two requests. If either changes, it drops the estimate and the confirmation, and you estimate again. After a partial failure, a new estimate covers only the contract that is still missing. The page never asks for a private key.
 
 ## What this stack refuses
 

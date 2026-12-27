@@ -22,6 +22,8 @@ contract ObjectRegistry is Roles {
 
     mapping(bytes32 => Object) public objects;
     mapping(bytes32 => mapping(uint64 => bytes32)) public versionDigest;
+    /// @notice True while someone other than the controller has suspended the object. The controller cannot end that.
+    mapping(bytes32 => bool) public onHold;
 
     error BadTransition(Lifecycle from, Lifecycle to);
     error VersionConflict();
@@ -65,10 +67,12 @@ contract ObjectRegistry is Roles {
         Object storage obj = objects[id];
         if (obj.state == Lifecycle.None) revert UnknownObject();
         if (to == Lifecycle.Revoked && !hasRole[STATUS_ADMIN][msg.sender]) revert Unauthorized(STATUS_ADMIN);
-        if (msg.sender != obj.controller && !hasRole[STATUS_ADMIN][msg.sender] && !hasRole[REGISTRAR][msg.sender]) {
+        bool controls = msg.sender == obj.controller && !onHold[id];
+        if (!controls && !hasRole[STATUS_ADMIN][msg.sender] && !hasRole[REGISTRAR][msg.sender]) {
             revert Unauthorized(STATUS_ADMIN);
         }
         if (!_allowed(obj.state, to)) revert BadTransition(obj.state, to);
+        onHold[id] = to == Lifecycle.Suspended && msg.sender != obj.controller;
         obj.state = to;
         emit LifecycleChanged(id, to);
     }

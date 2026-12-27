@@ -193,21 +193,17 @@ export function runCrossScenario():
     if (service.tradeView("trade-license").tradeId !== "trade-license") throw new Error("license trade missing");
     if (service.tradeView("trade-compute").dispute !== "OPEN") throw new Error("compute dispute was cleared");
     void licenseDecision;
+    const ledgers = service.exportLedgers();
     return {
       ok: true,
       titleZh: "NFT 之后的跨场景扩展",
       titleEn: "Cross-scenario extension after the NFT profile",
       trades: ["trade-license", "trade-compute", "trade-fee"],
       dispute: service.tradeView("trade-compute").dispute,
-      feeSplit: [
-        { obligationId: "obl-license", assetId: "USD_TEST", amount: "50", kind: "SERVICE" },
-        { obligationId: "obl-compute", assetId: "USD_TEST", amount: "40", kind: "SERVICE" },
-        { obligationId: "obl-net", assetId: "RWAIX_TEST", amount: "0", kind: "SERVICE" },
-        { obligationId: "obl-net-fee", assetId: "RWAIX_TEST", amount: "5", kind: "NETWORK_FEE" },
-      ],
+      feeSplit: ledgers.network.obligations.map(({ obligationId, assetId, approved, kind }) => ({ obligationId, assetId, amount: approved, kind })),
       budget: { parentCap: "100", children: ["40", "50"], rejected: "OVERSPEND" },
       reconciliation: { disputesResolvedBySilence: sweep.value.disputesResolvedBySilence },
-      ledgers: service.exportLedgers(),
+      ledgers,
     };
   } catch (error) {
     return { ok: false, detail: error instanceof Error ? error.message : String(error) };

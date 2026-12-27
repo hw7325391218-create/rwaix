@@ -63,11 +63,21 @@ export async function proveRange(value: bigint, min: bigint, max: bigint): Promi
   return proof;
 }
 
+/** The circuit limits the private value to 32 bits, not the bounds: a field-wrapped minimum such as r - 5 would prove. */
+function isBound(value: unknown): value is string {
+  return typeof value === "string" && /^(0|[1-9][0-9]{0,9})$/.test(value) && Number(value) <= 0xffffffff;
+}
+
 export async function verifyRange(proof: RangeProof): Promise<boolean> {
   if (proof.circuit !== "range32" || proof.schemaId !== "rwaix.zk.range.v1") return false;
-  if (proof.publicSignals.length !== 2) return false;
+  if (!isBound(proof.min) || !isBound(proof.max) || Number(proof.min) > Number(proof.max)) return false;
+  if (!Array.isArray(proof.publicSignals) || proof.publicSignals.length !== 2) return false;
   if (proof.publicSignals[0] !== proof.min || proof.publicSignals[1] !== proof.max) return false;
-  return snarkjs.groth16.verify(vkey, proof.publicSignals, proof.proof);
+  try {
+    return await snarkjs.groth16.verify(vkey, proof.publicSignals, proof.proof);
+  } catch {
+    return false; // malformed proof points
+  }
 }
 
 export async function shutdownProver(): Promise<void> {

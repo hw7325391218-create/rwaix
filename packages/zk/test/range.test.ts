@@ -1,9 +1,28 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { createRequire } from "node:module";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { ComputeAdapter } from "@rwaix/adapter-compute";
 import { ProtocolError, digestPrefixed, keyFromSeed, signRequest } from "@rwaix/protocol";
 import { ReferenceService } from "@rwaix/sdk";
 import { proveRange, shutdownProver, submitEvidenceWithProof, verifyRange, verifyReceiptWithProof } from "../src/index.js";
+
+after(shutdownProver);
+
+test("bounds outside 32 bits and malformed proofs are rejected", async () => {
+  const snarkjs = createRequire(import.meta.url)("snarkjs");
+  const artifact = (name: string) => fileURLToPath(new URL(`../artifacts/${name}`, import.meta.url));
+  // The circuit accepts a minimum that wraps around the BN254 scalar field: 3 - (r - 5) = 8.
+  const min = "21888242871839275222246405745257275088548364400416034343698204186575808495612";
+  const { proof, publicSignals } = await snarkjs.groth16.fullProve({ value: "3", min, max: "100" }, artifact("range32.wasm"), artifact("range32_final.zkey"));
+  assert.equal(await snarkjs.groth16.verify(createRequire(import.meta.url)(artifact("verification_key.json")), publicSignals, proof), true);
+  assert.equal(await verifyRange({ schemaId: "rwaix.zk.range.v1", circuit: "range32", min, max: "100", proof, publicSignals }), false);
+
+  const valid = await proveRange(5n, 1n, 9n);
+  for (const change of [{ proof: {} }, { publicSignals: null }, { min: "01", publicSignals: ["01", "9"] }, { min: undefined, publicSignals: [undefined, "9"] }]) {
+    assert.equal(await verifyRange({ ...valid, ...change } as unknown as typeof valid), false);
+  }
+});
 
 test("range proof verifies and is required again at verifyReceipt", async () => {
   const proof = await proveRange(21n, 18n, 65n);
@@ -92,7 +111,6 @@ test("range proof verifies and is required again at verifyReceipt", async () => 
     proof,
   );
   assert.equal(checked.ok, true, checked.ok ? "" : `${checked.error} ${checked.message}`);
-  await shutdownProver();
 });
 
 test("verifyReceiptWithProof is exported", () => {

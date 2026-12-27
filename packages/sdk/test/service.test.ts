@@ -623,3 +623,106 @@ test("credential proof is checked when present", () => {
   })));
   assert.equal(stored.ok, true, stored.ok ? "" : stored.message);
 });
+
+test("late chain notices leave unknown and settled payments as they are", () => {
+  let sequence = 0;
+  const notify = (inclusion: string, mode = "CONFIRM") => {
+    const result = service.executeIntent(call(executor, "executeIntent", baseRequest("rwaix.request.executeIntent.v1", `idem-late-${sequence += 1}`, { intentId: "intent-2", mode, inclusion })));
+    return result.ok ? result.value.state : result.error;
+  };
+  const settle = (op: string) => service.trade(call(treasury, "trade", baseRequest("rwaix.request.trade.v1", `idem-late-${op}`, { op, paymentAttemptId: "pay-intent-2" })));
+  const intent = () => {
+    const { state, inclusion } = (service.toJSON() as { intents: Array<Record<string, string>> }).intents.find((item) => item.intentId === "intent-2")!;
+    return [state, inclusion];
+  };
+  assert.equal(notify("REORGED"), "CHAIN_EVENT_REORGED");
+  assert.deepEqual(intent(), ["OUTCOME_UNKNOWN", "REORGED"]);
+  assert.equal(notify("FINAL"), "EXECUTED");
+  assert.equal(settle("RECONCILE").ok, true);
+  assert.equal(settle("APPLY").ok, true);
+  assert.equal(notify("REORGED"), "CHAIN_EVENT_REORGED");
+  assert.equal(notify("INCLUDED"), "FINALITY_NOT_REACHED");
+  assert.equal(notify("FINAL"), "STATE_CONFLICT");
+  assert.deepEqual(intent(), ["EXECUTED", "FINAL"]);
+  assert.equal(service.network.attempts.get("pay-intent-2")?.fundsReceiptState, "ATTRIBUTED");
+  assert.equal(service.network.coverage("obl-2"), 40n);
+});
+
+test("a request signed for another chain is refused", () => {
+  const body = baseRequest("rwaix.request.checkStatus.v1", "idem-chain", { subjectRef: "subject-2", atTime: "2026-10-11T00:00:00Z" });
+  const meta = { nonce: "nonce-other-chain", deadline: "2026-10-12T00:00:00Z" };
+  const refused = service.checkStatus(signRequest(customer, "checkStatus", body, { ...meta, chainId: "1" }));
+  assert.ok(!refused.ok);
+  assert.equal(refused.error, "SIGNING_DOMAIN_MISMATCH");
+  assert.equal(service.checkStatus(signRequest(customer, "checkStatus", body, meta)).ok, true);
+});
+
+test("malformed agent grants return an error instead of throwing", () => {
+  const grant = { grantId: "grant-1", agent: "agent-1", tools: ["render"], payees: ["provider"], assets: ["USD_TEST"], cap: "10", expiry: "2026-12-01T00:00:00Z" };
+  const open = (id: string, extra: Record<string, unknown>) => service.agent(call(customer, "agent", baseRequest("rwaix.request.agent.v1", `idem-agent-${id}`, { op: "OPEN", ...extra })));
+  const malformed = { ...grant, cap: "ten" };
+  const { expiry: _expiry, ...endless } = grant;
+  for (const [index, extra] of [{}, { grant: {} }, { grant: malformed }, { grant: { ...grant, cap: "-1" } }, { grant: endless }, { grant: { ...grant, tools: "render" } }].entries()) {
+    const result = open(String(index), extra);
+    assert.ok(!result.ok);
+    assert.equal(result.error, "SCHEMA_INVALID");
+  }
+  assert.equal(open("valid", { grant }).ok, true);
+});
+
+test("a status answer uses the worst entry and refuses an incomplete status list", () => {
+  const check = (id: string, extra: Record<string, unknown>) => service.checkStatus(call(customer, "checkStatus", baseRequest("rwaix.request.checkStatus.v1", `idem-check-${id}`, {
+    subjectRef: "listed", atTime: "2026-10-11T00:00:00Z", ...extra,
+  })));
+  const entries = ["ACTIVE", "REVOKED"].map((status) => ({ subjectRef: "listed", status }));
+  const listed = check("twice", { snapshot: { schemaId: "rwaix.status.snapshot.v1", snapshotId: "s", asOf: "2026-10-11T00:00:00Z", entries } });
+  assert.ok(listed.ok);
+  assert.deepEqual([listed.value.subjectStatus, listed.value.reason], ["REVOKED", "REVOKED"]);
+  const partial = check("partial", { statusList: {}, statusIndex: "0", statusPurpose: "revocation" });
+  assert.ok(!partial.ok);
+  assert.equal(partial.error, "SCHEMA_INVALID");
+});
+
+test("a snapshot does not change when the service does", () => {
+  const snapshot = service.toJSON() as Parameters<ReferenceService["loadJSON"]>[0];
+  const before = structuredClone(snapshot);
+  const copy = new ReferenceService({ clock, verifier });
+  copy.loadJSON(snapshot);
+  for (const target of [service, copy]) {
+    const published = target.publishVersion(call(provider, "publishVersion", baseRequest("rwaix.request.publishVersion.v1", "idem-snapshot", {
+      objectId: "svc-2", bindingVersion: "2", contentDigest: content2, metadataDigest: meta,
+    })));
+    assert.equal(published.ok, true, published.ok ? "" : published.message);
+  }
+  assert.deepEqual(snapshot, before);
+});
+
+test("a controller cannot end a suspension that a registrar imposed", () => {
+  const registrar = keyFromSeed("registrar");
+  const grants = [{ signer: registrar.publicRef, role: "REGISTRAR" as const }];
+  let target = new ReferenceService({ clock, verifier, grants });
+  let version = 0;
+  const publish = (key: P256Key, lifecycleTransition?: string) => {
+    const result = target.publishVersion(call(key, "publishVersion", baseRequest("rwaix.request.publishVersion.v1", `idem-hold-${nonce}`, {
+      objectId: "held", bindingVersion: String(version + 1), contentDigest: content, metadataDigest: meta, ...(lifecycleTransition ? { lifecycleTransition } : {}),
+    })));
+    if (result.ok) version += 1;
+    return result.ok ? result.value.lifecycleState : result.error;
+  };
+  assert.equal(target.registerObject(call(provider, "registerObject", baseRequest("rwaix.request.registerObject.v1", "idem-held", {
+    objectId: "held", objectType: "SUBJECT", controller: provider.publicRef, lifecyclePolicy: "NON_TRANSFERABLE", metadataDigest: meta,
+  }))).ok, true);
+  assert.equal(publish(provider), "ACTIVE");
+  assert.equal(publish(provider, "SUSPENDED"), "SUSPENDED");
+  assert.equal(publish(provider, "ACTIVE"), "ACTIVE");
+
+  assert.equal(publish(registrar, "SUSPENDED"), "SUSPENDED");
+  const snapshot = target.toJSON() as Parameters<ReferenceService["loadJSON"]>[0];
+  target = new ReferenceService({ clock, verifier });
+  target.loadJSON(snapshot);
+  assert.equal(publish(provider, "ACTIVE"), "UNAUTHORIZED");
+  assert.equal(publish(provider, "RETIRED"), "UNAUTHORIZED");
+  assert.equal(publish(provider), "SUSPENDED");
+  assert.equal(publish(registrar, "ACTIVE"), "ACTIVE");
+  assert.equal(publish(provider, "RETIRED"), "RETIRED");
+});

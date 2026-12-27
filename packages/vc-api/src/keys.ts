@@ -43,7 +43,21 @@ function multibase(bytes: Uint8Array): string {
   return `z${base58btc(bytes)}`;
 }
 
-export async function loadIssuers(): Promise<{ eddsa: IssuerProfile; ecdsa: IssuerProfile }> {
+interface Issuers {
+  eddsa: IssuerProfile;
+  ecdsa: IssuerProfile;
+}
+
+let loaded: { from: string; issuers: Issuers } | undefined;
+
+/** Issuer profiles for the current environment. Keys are derived again only when the variables change. */
+export async function loadIssuers(): Promise<Issuers> {
+  const from = JSON.stringify([process.env.RWAIX_VC_EDDSA_SEED_HEX, process.env.RWAIX_VC_ECDSA_KEY_HEX]);
+  if (loaded?.from !== from) loaded = { from, issuers: await deriveIssuers() };
+  return loaded.issuers;
+}
+
+async function deriveIssuers(): Promise<Issuers> {
   const edSeed = hexKey("RWAIX_VC_EDDSA_SEED_HEX") ?? sha256(new TextEncoder().encode("rwaix-ed25519-v1:vc-api-eddsa"));
   const edPublic = ed25519.getPublicKey(edSeed);
   const edDid = didKeyEd25519(edPublic);
