@@ -171,3 +171,118 @@ test("obligations, quotes and bonds reject negative amounts and open together or
   assert.throws(() => book.lockBond({ bondId: "b1", subject: "node-1", assetId: "RWAIX_TEST", lockedAmount: -5n, state: "PROPOSED" }), invalid);
   assert.deepEqual([book.attempts.size, book.bonds.size], [0, 0]);
 });
+
+test("an unknown payment is resolved by its own role, and only then stops blocking its obligation", () => {
+  const book = ledger();
+  const reserve = (paymentAttemptId: string, amount: bigint) => book.reserve({ obligationId: "fee-1", paymentAttemptId, assetId: "RWAIX_TEST", amount });
+  const refused = (code: string) => ({ name: "ProtocolError", code });
+  reserve("a1", 40n);
+  reserve("a2", 30n);
+  assert.throws(() => book.resolveUnknown("a1", "FAILED_CONFIRMED", "OUTCOME_RESOLVER"), refused("STATE_CONFLICT"));
+  book.markUnknown("a1");
+  book.markUnknown("a2");
+  assert.throws(() => book.resolveUnknown("a1", "FAILED_CONFIRMED", "TREASURY"), refused("UNAUTHORIZED"));
+  assert.equal(book.coverage("fee-1"), 70n);
+
+  const failed = book.resolveUnknown("a1", "FAILED_CONFIRMED", "OUTCOME_RESOLVER");
+  assert.deepEqual([failed.outcome, failed.instructionState, failed.fundsReceiptState], ["FAILED_CONFIRMED", "FAILED_CONFIRMED", "NONE"]);
+  assert.equal(book.coverage("fee-1"), 30n);
+  assert.throws(() => reserve("a3", 1n), refused("OUTCOME_UNKNOWN"));
+  assert.throws(() => book.resolveUnknown("a1", "CONFIRMED_EXECUTION", "OUTCOME_RESOLVER"), refused("STATE_CONFLICT"));
+
+  book.resolveUnknown("a2", "CONFIRMED_EXECUTION", "OUTCOME_RESOLVER");
+  // Marked as unknown again, a payment that was made could be resolved as failed.
+  assert.throws(() => book.markUnknown("a2"), refused("STATE_CONFLICT"));
+  assert.equal(book.coverage("fee-1"), 30n);
+  assert.throws(() => reserve("a3", 71n), refused("OVERSPEND"));
+  reserve("a3", 70n);
+  book.attribute("a2");
+  assert.equal(book.discharge("a2").dischargeState, "DISCHARGED");
+});
+
+test("attempts that share a quote stay within it, and only a certain failure gives its amount back", () => {
+  const book = ledger();
+  const now = "2026-10-11T00:00:00Z";
+  const refused = (code: string) => ({ name: "ProtocolError", code });
+  book.acceptQuote(quote({ settledAmount: 30n, maxDebit: 70n }), now);
+  const used = (from = book) => from.quotes.get("q1")?.consumed;
+  book.reserveQuote("q1", "a1", 30n, now);
+  book.reserveQuote("q1", "a2", 30n, now);
+  assert.throws(() => book.reserveQuote("q1", "a3", 30n, now), refused("OVERSPEND"));
+  // A quote that is used up does not hide a better reason.
+  assert.throws(() => book.reserveQuote("q1", "a2", 30n, now), refused("DUPLICATE_ATTEMPT"));
+  assert.equal(used(), 60n);
+  assert.equal(book.attempts.has("a3"), false);
+
+  for (let i = 0; i < 3; i += 1) book.confirmFailed("a1");
+  assert.equal(used(), 30n);
+  book.reserveQuote("q1", "a3", 30n, now);
+  book.markUnknown("a2");
+  book.markUnknown("a3");
+  assert.throws(() => book.reserveQuote("q1", "a4", 30n, now), refused("OUTCOME_UNKNOWN"));
+  assert.equal(used(), 60n);
+  book.resolveUnknown("a2", "CONFIRMED_EXECUTION", "OUTCOME_RESOLVER");
+  assert.equal(used(), 60n);
+
+  // Snapshots of earlier versions still count failed attempts.
+  const snapshot = structuredClone(book.toJSON());
+  snapshot.quotes[0]!.consumed = "90";
+  const copy = new NetworkLedger();
+  copy.loadJSON(snapshot);
+  assert.equal(used(copy), 60n);
+  copy.resolveUnknown("a3", "FAILED_CONFIRMED", "OUTCOME_RESOLVER");
+  assert.equal(used(copy), 30n);
+  assert.equal(copy.coverage("fee-1"), 30n);
+
+  // An attempt that names the quote itself counts as well.
+  const reserve = (paymentAttemptId: string, amount: bigint) => copy.reserve({ obligationId: "fee-1", paymentAttemptId, assetId: "RWAIX_TEST", amount, quoteId: "q1" });
+  assert.throws(() => reserve("a5", 41n), refused("OVERSPEND"));
+  reserve("a5", 40n);
+  assert.equal(used(copy), 70n);
+  copy.confirmFailed("a5");
+  assert.equal(used(copy), 30n);
+
+  // One that names no quote leaves all of them alone, whatever their ID is.
+  copy.acceptQuote({ ...quote(), quoteId: "" }, now);
+  copy.reserve({ obligationId: "fee-1", paymentAttemptId: "a6", assetId: "RWAIX_TEST", amount: 10n });
+  assert.deepEqual([copy.quotes.get("")?.consumed, used(copy)], [0n, 30n]);
+
+  // An attempt can name a quote before it is accepted. Its failure must not free more than it used.
+  for (const paymentAttemptId of ["a7", "a8"]) copy.reserve({ obligationId: "fee-1", paymentAttemptId, assetId: "RWAIX_TEST", amount: 10n, quoteId: "q2" });
+  copy.confirmFailed("a8");
+  copy.acceptQuote({ ...quote({ settledAmount: 5n, maxDebit: 10n }), quoteId: "q2" }, now);
+  assert.equal(copy.quotes.get("q2")?.consumed, 10n);
+  copy.confirmFailed("a7");
+  assert.equal(copy.quotes.get("q2")?.consumed, 0n);
+});
+
+test("a proposed reward needs an approver before it uses the budget or can be claimed", () => {
+  const book = ledger();
+  const refused = (code: string) => ({ name: "ProtocolError", code });
+  const claim = (claimId: string, amount: bigint, serviceId = "job-1") => ({
+    claimId, serviceId, provider: "provider-1", budgetPeriod: "2026-10", amount, assetId: "RWAIX_TEST", source: "EARNED_FEE" as const,
+  });
+  book.setBudget("2026-10", 100n);
+  const allocated = () => book.budgets.get("2026-10")?.allocated;
+  assert.equal(book.proposeReward(claim("c1", 60n)).state, "SUBMITTED");
+  assert.throws(() => book.proposeReward(claim("c1", 60n)), refused("DUPLICATE_REWARD"));
+  assert.throws(() => book.claimReward("c1"), refused("STATE_CONFLICT"));
+  assert.throws(() => book.approveReward("c1", "TREASURY"), refused("UNAUTHORIZED"));
+  assert.equal(allocated(), 0n);
+
+  assert.equal(book.approveReward("c1", "REWARD_APPROVER").state, "APPROVED");
+  assert.throws(() => book.approveReward("c1", "REWARD_APPROVER"), refused("STATE_CONFLICT"));
+  assert.equal(allocated(), 60n);
+  assert.throws(() => book.claimReward("c1", "someone-else"), refused("UNAUTHORIZED"));
+  assert.equal(book.claimReward("c1", "provider-1").state, "CLAIMED");
+
+  // Several people may propose the same service or more than the budget holds. Approval decides.
+  book.proposeReward(claim("c2", 10n));
+  assert.throws(() => book.approveReward("c2", "REWARD_APPROVER"), refused("DUPLICATE_REWARD"));
+  book.proposeReward(claim("c3", 41n, "job-2"));
+  assert.throws(() => book.approveReward("c3", "REWARD_APPROVER"), refused("OVERSPEND"));
+  assert.throws(() => book.rejectReward("c3", "TREASURY"), refused("UNAUTHORIZED"));
+  assert.equal(book.rejectReward("c3", "REWARD_APPROVER").state, "REJECTED");
+  assert.throws(() => book.approveReward("c3", "REWARD_APPROVER"), refused("STATE_CONFLICT"));
+  assert.equal(allocated(), 60n);
+});

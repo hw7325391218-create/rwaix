@@ -20,9 +20,12 @@ import {
   type SignedRequest,
 } from "@rwaix/protocol";
 import { issueReceipt, verifyReceipt, type TrustReceipt } from "@rwaix/verifier";
+import { EvidenceBook, type CredentialEnvelope, type IssuerKeys } from "./evidence.js";
+import { assertOwnId } from "./ids.js";
 import { TradeBook, type AcceptanceBody, type DisputeBody, type TradeEnvelope, type TradeEvent } from "./trade.js";
 
-export type Role = "REGISTRAR" | "EXECUTOR" | "TREASURY" | "SLASHER" | "BOND_RELEASE" | "REWARD_APPROVER" | "STATUS_ADMIN";
+/** OUTCOME_RESOLVER decides what became of an unknown payment. Do not give it to a signer who is also EXECUTOR. */
+export type Role = "REGISTRAR" | "EXECUTOR" | "TREASURY" | "SLASHER" | "BOND_RELEASE" | "REWARD_APPROVER" | "STATUS_ADMIN" | "OUTCOME_RESOLVER";
 
 interface ObjectRecord {
   objectId: string;
@@ -58,6 +61,22 @@ interface StoredReceipt {
   proof: string;
   decision: PolicyDecision;
   input: EvaluationInput;
+  /** Set if the service had checked the evidence when it signed. */
+  checkedEvidence?: true;
+}
+
+export interface ServiceOptions {
+  clock?: Clock;
+  verifier: P256Key;
+  audience?: string;
+  chainId?: string;
+  grants?: Array<{ signer: string; role: Role }>;
+  /**
+   * Signs receipts only for evidence, subjects and statuses that this service has checked itself.
+   * Without it, a receipt says that a decision follows from what the caller supplied, not that this is true.
+   * Give such a service a verifier key of its own, because its receipts look the same.
+   */
+  checkedEvidence?: { issuerKeys: IssuerKeys };
 }
 
 interface IntentRecord {
@@ -95,6 +114,7 @@ export class ReferenceService {
   /** Objects suspended by someone other than their controller. The controller cannot end that. */
   private readonly onHold = new Set<string>();
   private readonly evidence = new Map<string, unknown>();
+  private readonly evidenceBook: EvidenceBook | undefined;
   private readonly receipts = new Map<string, StoredReceipt>();
   private readonly intents = new Map<string, IntentRecord>();
   private readonly intentNonces = new Set<string>();
@@ -108,7 +128,8 @@ export class ReferenceService {
   private readonly trades: TradeBook;
   private readonly clockValue: Clock;
 
-  constructor(private readonly opts: { clock?: Clock; verifier: P256Key; audience?: string; chainId?: string; grants?: Array<{ signer: string; role: Role }> }) {
+  constructor(private readonly opts: ServiceOptions) {
+    this.evidenceBook = opts.checkedEvidence && new EvidenceBook(opts.checkedEvidence.issuerKeys);
     this.audience = opts.audience ?? SERVICE_AUDIENCE;
     this.chainId = opts.chainId ?? "31337";
     this.clockValue = opts.clock ?? new ManualClock("2026-10-11T00:00:00Z");
@@ -138,6 +159,7 @@ export class ReferenceService {
   registerObject(signed: SignedRequest): Result<ObjectRecord> {
     return this.mutate("registerObject", "rwaix.request.registerObject.v1", signed, (signer, request) => {
       if (request.controller !== signer && !this.has(signer, "REGISTRAR")) throw new ProtocolError("UNAUTHORIZED");
+      assertOwnId(String(request.objectId), String(request.controller));
       if (this.objects.has(String(request.objectId))) throw new ProtocolError("STATE_CONFLICT", "object exists");
       const record: ObjectRecord = {
         objectId: String(request.objectId),
@@ -209,8 +231,9 @@ export class ReferenceService {
   }
 
   submitEvidence(signed: SignedRequest): Result<{ evidenceId: string; evidenceRoot: string }> {
-    return this.mutate("submitEvidence", "rwaix.request.submitEvidence.v1", signed, (_signer, request) => {
-      const credential = request.credential as { proof?: string; claims?: unknown; claimsDigest?: string; issuer?: string } | undefined;
+    return this.mutate("submitEvidence", "rwaix.request.submitEvidence.v1", signed, (signer, request) => {
+      const credential = request.credential as (CredentialEnvelope & { claimsDigest?: string }) | undefined;
+      const checked = credential && this.evidenceBook?.check(credential);
       if (credential?.proof) {
         const body = { ...credential };
         delete body.proof;
@@ -226,7 +249,7 @@ export class ReferenceService {
       }
       if (typeof request.selectiveDisclosure === "string") {
         const presented = verifySelectiveDisclosure(request.selectiveDisclosure);
-        const claims = credential?.claims as Record<string, unknown> | undefined;
+        const claims = credential?.claims;
         if (claims) {
           for (const [key, value] of Object.entries(presented.claims)) {
             if (claims[key] !== value) throw new ProtocolError("SCHEMA_INVALID", `disclosed claim ${key} does not match the credential`);
@@ -240,6 +263,7 @@ export class ReferenceService {
       const evidenceId = String(request.evidenceId);
       if (this.evidence.has(evidenceId)) throw new ProtocolError("STATE_CONFLICT", "evidence exists");
       this.evidence.set(evidenceId, request.graph);
+      this.evidenceBook?.add(request.graph as EvaluationInput["graph"], signer, checked);
       return { evidenceId, evidenceRoot: digestPrefixed(request.graph) };
     });
   }
@@ -248,13 +272,19 @@ export class ReferenceService {
     return this.mutate("evaluatePolicy", "rwaix.request.evaluatePolicy.v1", signed, (_signer, request) => {
       const input = this.evaluationInput(request);
       const object = this.mustObject(input.context.objectRef.objectId);
-      if (!this.versions.get(object.objectId)?.has(input.context.objectRef.bindingVersion)) {
-        throw new ProtocolError("NOT_FOUND", "object version");
+      const version = this.versions.get(object.objectId)?.get(input.context.objectRef.bindingVersion);
+      if (!version) throw new ProtocolError("NOT_FOUND", "object version");
+      if (this.evidenceBook) {
+        const subject = version.subjectBinding ?? object.subjectRef;
+        if (subject !== undefined && subject !== input.context.subjectRef) {
+          throw new ProtocolError("STATE_CONFLICT", "the object is bound to another subject");
+        }
+        this.evidenceBook.assertKnown(input, this.clock().now(), (subjectRef) => this.status.get(subjectRef));
       }
       const issued = issueReceipt(input, this.opts.verifier);
       validateBySchemaId("rwaix.receipt.v1", issued.receipt);
       validateBySchemaId("rwaix.decision.v1", issued.decision);
-      this.receipts.set(issued.receipt.receiptId, { ...issued, input });
+      this.receipts.set(issued.receipt.receiptId, { ...issued, input, ...(this.evidenceBook ? { checkedEvidence: true } : {}) });
       return issued;
     });
   }
@@ -343,6 +373,9 @@ export class ReferenceService {
       if (!stored) throw new ProtocolError("NOT_FOUND", "receipt");
       verifyReceipt({ receipt: stored.receipt, proof: stored.proof });
       if (stored.receipt.decision !== "ALLOW") throw new ProtocolError("STATE_CONFLICT", "execution requires ALLOW");
+      if (this.evidenceBook && !stored.checkedEvidence) {
+        throw new ProtocolError("STATE_CONFLICT", "the receipt was signed without checking its evidence");
+      }
       const now = this.clock().now();
       if (now > stored.receipt.validUntil || now > String(request.intentDeadline)) throw new ProtocolError("EXPIRED");
       const object = this.mustObject(stored.input.context.objectRef.objectId);
@@ -413,8 +446,10 @@ export class ReferenceService {
 
   executeIntent(signed: SignedRequest): Result<IntentRecord> {
     return this.mutate("executeIntent", "rwaix.request.executeIntent.v1", signed, (signer, request) => {
-      if (!this.has(signer, "EXECUTOR")) throw new ProtocolError("UNAUTHORIZED");
       const intent = this.intents.get(String(request.intentId));
+      // Only this role can report an unknown payment as failed. It has no part in other intents.
+      const resolving = intent?.state === "OUTCOME_UNKNOWN" && this.has(signer, "OUTCOME_RESOLVER");
+      if (!resolving && !this.has(signer, "EXECUTOR")) throw new ProtocolError("UNAUTHORIZED");
       if (!intent) throw new ProtocolError("NOT_FOUND", "intent");
       const inclusion = String(request.inclusion);
       // A late notice is reported, but it cannot reopen a settled intent or turn an unknown outcome into a new attempt.
@@ -437,8 +472,13 @@ export class ReferenceService {
         return intent;
       }
       if (mode === "FAIL_CONFIRMED") {
-        this.network.confirmFailed(intent.paymentAttemptId);
-        if (intent.agentGrantId) this.budgets.release(intent.intentId);
+        if (resolving) {
+          this.network.resolveUnknown(intent.paymentAttemptId, "FAILED_CONFIRMED", "OUTCOME_RESOLVER");
+          if (intent.agentGrantId) this.budgets.resolveUnknown(intent.intentId, false);
+        } else {
+          this.network.confirmFailed(intent.paymentAttemptId);
+          if (intent.agentGrantId) this.budgets.release(intent.intentId);
+        }
         intent.state = "FAILED_CONFIRMED";
         return intent;
       }
@@ -534,6 +574,7 @@ export class ReferenceService {
       versions: [...this.versions].map(([objectId, versions]) => [objectId, [...versions.values()]]),
       onHold: [...this.onHold],
       evidence: [...this.evidence],
+      ...(this.evidenceBook ? { checkedEvidence: this.evidenceBook.toJSON() } : {}),
       receipts: [...this.receipts],
       intents: [...this.intents.values()],
       intentNonces: [...this.intentNonces],
@@ -559,6 +600,8 @@ export class ReferenceService {
     /** Absent in snapshots written before suspensions were tracked. */
     onHold?: string[];
     evidence: Array<[string, unknown]>;
+    /** Absent in snapshots of a service that does not check evidence. */
+    checkedEvidence?: ReturnType<EvidenceBook["toJSON"]>;
     receipts: Array<[string, StoredReceipt]>;
     intents: IntentRecord[];
     intentNonces: string[];
@@ -592,6 +635,7 @@ export class ReferenceService {
     for (const [objectId, versions] of raw.versions) this.versions.set(objectId, new Map(versions.map((version) => [version.bindingVersion, version])));
     for (const objectId of raw.onHold ?? []) this.onHold.add(objectId);
     for (const [id, value] of raw.evidence) this.evidence.set(id, value);
+    this.evidenceBook?.loadJSON(raw.checkedEvidence);
     for (const [id, value] of raw.receipts) this.receipts.set(id, value);
     for (const intent of raw.intents) this.intents.set(intent.intentId, intent);
     for (const nonce of raw.intentNonces) this.intentNonces.add(nonce);

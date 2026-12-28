@@ -5,7 +5,8 @@ import {Roles} from "./Roles.sol";
 import {TokenRegistry} from "./TokenRegistry.sol";
 
 /// @notice Fee quotes, reservations, and coverage.
-/// @dev Rights-distribution obligations cannot be drawn here. OUTCOME_UNKNOWN keeps coverage.
+/// @dev Rights-distribution obligations cannot be drawn here. OUTCOME_UNKNOWN keeps coverage until OUTCOME_RESOLVER
+///      has recorded what became of the payment.
 contract FeeModule is Roles {
     enum Kind {
         None,
@@ -50,10 +51,17 @@ contract FeeModule is Roles {
         bool exists;
     }
 
+    /// @notice Nobody has this role after deployment. Keep it apart from FEE_OPERATOR, which starts the payments.
+    bytes32 public constant OUTCOME_RESOLVER = keccak256("OUTCOME_RESOLVER");
+
     TokenRegistry public immutable registry;
     mapping(bytes32 => Obligation) public obligations;
     mapping(bytes32 => Quote) public quotes;
     mapping(bytes32 => Attempt) public attempts;
+    /// @notice Number of attempts per obligation whose outcome is unknown.
+    mapping(bytes32 => uint256) public openUnknowns;
+    /// @notice The quote that an attempt draws on. Zero if there is none.
+    mapping(bytes32 => bytes32) public quoteOf;
 
     error NotFound();
     error StateConflict();
@@ -92,7 +100,8 @@ contract FeeModule is Roles {
         uint64 expiry,
         bytes32 obligationId
     ) external onlyRole(FEE_OPERATOR) whenNotPaused {
-        if (quotes[quoteId].exists) revert StateConflict();
+        // `quoteOf` uses zero for attempts without a quote.
+        if (quoteId == bytes32(0) || quotes[quoteId].exists) revert StateConflict();
         TokenRegistry.Asset memory asset = registry.get(assetId);
         if (!asset.exists || asset.token != token) revert AssetMismatch();
         if (asset.decimals != decimals_) revert DecimalsMismatch();
@@ -112,6 +121,9 @@ contract FeeModule is Roles {
         if (executionDebit > quote.maxDebit) revert PriceDeviation();
         _reserve(quote.obligationId, attemptId, quote.assetId, quote.settled);
         quote.consumed += quote.settled;
+        // Several attempts may share a quote, but together they stay within the amount that was accepted.
+        if (quote.consumed > quote.maxDebit) revert Overspend();
+        quoteOf[attemptId] = quoteId;
     }
 
     function reserve(bytes32 obligationId, bytes32 attemptId, bytes32 assetId, uint256 amount) external onlyRole(FEE_OPERATOR) whenNotPaused {
@@ -120,10 +132,27 @@ contract FeeModule is Roles {
 
     function markUnknown(bytes32 attemptId) external onlyRole(FEE_OPERATOR) whenNotPaused {
         Attempt storage attempt = attempts[attemptId];
-        if (!attempt.exists || attempt.outcome == Outcome.Failed) revert StateConflict();
+        if (!attempt.exists || attempt.outcome == Outcome.Failed || attempt.outcome == Outcome.Confirmed) revert StateConflict();
+        if (attempt.outcome != Outcome.Unknown) openUnknowns[attempt.obligationId] += 1;
         attempt.outcome = Outcome.Unknown;
         obligations[attempt.obligationId].hasUnknown = true;
         emit OutcomeChanged(attemptId, Outcome.Unknown);
+    }
+
+    /// @notice Records the outcome of an unknown payment, after the original transaction has been looked up.
+    /// @param executed An executed payment keeps its coverage. A failed one releases it.
+    function resolveUnknown(bytes32 attemptId, bool executed) external onlyRole(OUTCOME_RESOLVER) whenNotPaused {
+        Attempt storage attempt = attempts[attemptId];
+        if (attempt.outcome != Outcome.Unknown) revert StateConflict();
+        openUnknowns[attempt.obligationId] -= 1;
+        // Other unknown payments of the same obligation still block it.
+        if (openUnknowns[attempt.obligationId] == 0) obligations[attempt.obligationId].hasUnknown = false;
+        if (executed) {
+            attempt.outcome = Outcome.Confirmed;
+            emit OutcomeChanged(attemptId, Outcome.Confirmed);
+        } else {
+            _fail(attemptId);
+        }
     }
 
     function confirmFailed(bytes32 attemptId) external onlyRole(FEE_OPERATOR) whenNotPaused {
@@ -132,13 +161,21 @@ contract FeeModule is Roles {
         if (attempt.outcome == Outcome.Unknown || obligations[attempt.obligationId].hasUnknown) revert OutcomeUnknown();
         // Failing an attempt twice would release coverage that belongs to another attempt.
         if (attempt.outcome != Outcome.Reserved) revert StateConflict();
-        obligations[attempt.obligationId].covered -= attempt.amount;
-        attempt.outcome = Outcome.Failed;
-        emit OutcomeChanged(attemptId, Outcome.Failed);
+        _fail(attemptId);
     }
 
     function coverage(bytes32 obligationId) external view returns (uint256) {
         return obligations[obligationId].covered;
+    }
+
+    /// @dev Releases the coverage, and gives the amount back to the quote it came from.
+    function _fail(bytes32 attemptId) internal {
+        Attempt storage attempt = attempts[attemptId];
+        obligations[attempt.obligationId].covered -= attempt.amount;
+        bytes32 quoteId = quoteOf[attemptId];
+        if (quoteId != bytes32(0)) quotes[quoteId].consumed -= attempt.amount;
+        attempt.outcome = Outcome.Failed;
+        emit OutcomeChanged(attemptId, Outcome.Failed);
     }
 
     function _reserve(bytes32 obligationId, bytes32 attemptId, bytes32 assetId, uint256 amount) internal {

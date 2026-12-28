@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NetworkLedger } from "@rwaix/economics";
 import { ProtocolError, digestPrefixed, schemaDigest, type Clock } from "@rwaix/protocol";
+import { assertOwnId } from "./ids.js";
 
 interface ExtensionRow {
   id: string;
@@ -163,6 +164,7 @@ export class TradeBook {
 
   submit(event: TradeEvent, signer: string): Record<string, unknown> {
     if (event.actor !== signer) throw new ProtocolError("UNAUTHORIZED", "event actor is not the signer");
+    assertOwnId(event.streamId, signer);
     if (!event.authorityRef) throw new ProtocolError("MISSING_AUTHORITY", "authorityRef is required");
     if (event.obligationApplicable === false && event.obligationId) {
       throw new ProtocolError("SCHEMA_INVALID", "obligationId must be omitted when obligationApplicable is false");

@@ -1,8 +1,11 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { issueWithSuite, verifyCredentialDocument, verifyPresentationDocument } from "./credentials.js";
+import { issueWithSuite, verifyCredentialDocument, verifyIssuedCredential, verifyPresentationDocument } from "./credentials.js";
+import { VcApiError } from "./error.js";
 import { loadIssuers } from "./keys.js";
-import { VcApiError } from "./validate.js";
+import { clientOf, secondsToWait } from "./limits.js";
+import { assertIssuerGuarded, vcApiSettings } from "./settings.js";
 
 export interface VcApiServer {
   server: ReturnType<typeof createServer>;
@@ -67,6 +70,12 @@ export function vcApiPath(pathname: string): string | undefined {
   return undefined;
 }
 
+function hasToken(request: IncomingMessage, token: string): boolean {
+  const given = /^Bearer +(\S+)$/i.exec(request.headers.authorization ?? "")?.[1] ?? "";
+  const digest = (text: string) => createHash("sha256").update(text).digest();
+  return timingSafeEqual(digest(given), digest(token));
+}
+
 export async function handleVcApi(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
   const url = URL.parse(request.url ?? "/", "http://127.0.0.1");
   if (!url) {
@@ -80,10 +89,21 @@ export async function handleVcApi(request: IncomingMessage, response: ServerResp
     return true;
   }
   try {
+    const { issueToken, requestsPerMinute, clientAddressHeader } = vcApiSettings();
+    const seconds = requestsPerMinute === undefined ? 0 : secondsToWait(clientOf(request, clientAddressHeader), requestsPerMinute);
+    if (seconds > 0) {
+      response.setHeader("retry-after", String(seconds));
+      throw new VcApiError(429, "too many requests");
+    }
+    const issuing = path === "/credentials/issue" || path === "/ecdsa/credentials/issue";
+    if (issuing && issueToken !== undefined && !hasToken(request, issueToken)) {
+      response.setHeader("www-authenticate", "Bearer");
+      throw new VcApiError(401, "issuing requires a token");
+    }
     const body = await readJson(request);
     const record = typeof body === "object" && body !== null ? body as Record<string, unknown> : {};
     const options = typeof record.options === "object" && record.options !== null ? record.options as Record<string, unknown> : undefined;
-    if (path === "/credentials/issue" || path === "/ecdsa/credentials/issue") {
+    if (issuing) {
       const cryptosuite = path.startsWith("/ecdsa/") ? "ecdsa-rdfc-2019" : "eddsa-rdfc-2022";
       const verifiableCredential = await issueWithSuite(cryptosuite, record.credential);
       send(response, 200, { verifiableCredential });
@@ -92,6 +112,13 @@ export async function handleVcApi(request: IncomingMessage, response: ServerResp
     if (path === "/credentials/verify") {
       await verifyCredentialDocument(record.verifiableCredential, options);
       send(response, 200, { verified: true });
+      return true;
+    }
+    if (path === "/trusted/credentials/verify") {
+      // Ignoring these would look like a successful check.
+      if (options?.challenge != null || options?.domain != null) throw new VcApiError(400, "challenge and domain are not checked here");
+      const answer = await verifyIssuedCredential(record.verifiableCredential, options?.knownContext);
+      send(response, 200, { verified: true, ...answer });
       return true;
     }
     if (path === "/presentations/verify") {
@@ -112,6 +139,7 @@ export async function handleVcApi(request: IncomingMessage, response: ServerResp
 export async function startVcApi(options?: { host?: string; port?: number }): Promise<VcApiServer> {
   const host = options?.host ?? "127.0.0.1";
   const port = options?.port ?? Number(process.env.VC_API_PORT ?? 0);
+  assertIssuerGuarded(host);
   const issuers = await loadIssuers();
   const server = createServer({ headersTimeout: 15_000, requestTimeout: 60_000 }, (request, response) => {
     handleVcApi(request, response).then((handled) => {

@@ -4,7 +4,7 @@ This repository is the paper/test reference for the 2026-10-12 RWAIX whitepaper.
 
 ## Setup
 
-Requirements: Node.js 22 and pnpm 10.33.3. Foundry 1.8.5 is required for the contract tests and for acceptance items A42–A44.
+Requirements: Node.js 22.12 or a later 22, and pnpm 10.33.3. CI runs the tests on 22.12.0 and on the newest 22. Foundry 1.8.5 is required for the contract tests and for acceptance items A42–A44. The workflows, both Dockerfiles and the compose file name the same Foundry release, and a test compares them.
 
 ```bash
 pnpm install --frozen-lockfile
@@ -28,6 +28,8 @@ Modules that the conformance manifest marks `未评测` stay `未评测` until t
 Keep schema bytes frozen unless the change is an intentional schema edit. After a schema edit, run `pnpm freeze` and commit the new digest. A semantic change needs a new schema id.
 
 The policy engine exists twice, in `packages/policy-engine` and in `verifiers/python`. Change both together, add a case to `scripts/policy-cases.ts` with the outcome you intend, then run `pnpm vectors`, `pnpm test`, and `pnpm test:python`.
+
+A new optional parameter of a predicate goes into `OPTIONAL_PARAMS` of both engines. Older engines refuse a policy that uses it, so they never reach another decision.
 
 Do not add a path that asks for or stores a raw private key. The local Anvil key is the public Foundry development key and is not a mainnet signer. Do not enable token issuance. Issuance stays disabled until legal and compliance sign-off.
 

@@ -29,6 +29,12 @@ const suites = [
   },
 ] as const;
 
+/** The ECDSA suite reads two key files from the specification. Its own install script would clone the newest version. */
+const ecdsaVectors = {
+  repo: "https://github.com/w3c/vc-di-ecdsa.git",
+  commit: "ffa5f74f88f3ba50fcbd11f7bbd358ba5c804ae6",
+};
+
 function localConfig(base: string, eddsaDid: string, ecdsaDid: string): string {
   return `module.exports = {
   settings: { enableInteropTests: false, testAllImplementations: false },
@@ -89,6 +95,26 @@ function run(command: string, args: string[], cwd: string): Promise<{ code: numb
   });
 }
 
+async function fetchPinned(dir: string, repo: string, commit: string): Promise<void> {
+  const head = await run("git", ["-C", dir, "rev-parse", "HEAD"], work).catch(() => ({ code: 1, output: "" }));
+  if (head.code === 0 && head.output.includes(commit)) return;
+  await rm(dir, { recursive: true, force: true });
+  await run("git", ["init", dir], work);
+  await run("git", ["-C", dir, "remote", "add", "origin", repo], work);
+  const fetched = await run("git", ["-C", dir, "fetch", "--depth", "1", "origin", commit], work);
+  if (fetched.code !== 0) throw new Error(`failed to fetch ${repo}`);
+  const checked = await run("git", ["-C", dir, "checkout", "--detach", "FETCH_HEAD"], work);
+  if (checked.code !== 0) throw new Error(`failed to checkout ${commit} of ${repo}`);
+}
+
+/** HEAD alone says nothing about edited or added files. */
+async function refuseChanges(dir: string): Promise<void> {
+  const status = await run("git", ["-C", dir, "status", "--porcelain"], work);
+  if (status.code !== 0 || status.output.trim() !== "") {
+    throw new Error(`${dir} differs from the pinned commit. Delete it to fetch a clean copy:\n${status.output}`);
+  }
+}
+
 async function ensureSuite(suite: (typeof suites)[number]): Promise<string> {
   const dir = join(work, suite.id);
   await mkdir(work, { recursive: true });
@@ -96,25 +122,19 @@ async function ensureSuite(suite: (typeof suites)[number]): Promise<string> {
   if (!process.env.VC_SUITE_DIR && process.getuid && (await lstat(work)).uid !== process.getuid()) {
     throw new Error(`${work} belongs to another user. Set VC_SUITE_DIR to a directory of your own.`);
   }
-  const head = await run("git", ["-C", dir, "rev-parse", "HEAD"], work).catch(() => ({ code: 1, output: "" }));
-  if (head.code !== 0 || !head.output.includes(suite.commit)) {
-    await rm(dir, { recursive: true, force: true });
-    await run("git", ["init", dir], work);
-    await run("git", ["-C", dir, "remote", "add", "origin", suite.repo], work);
-    const fetched = await run("git", ["-C", dir, "fetch", "--depth", "1", "origin", suite.commit], work);
-    if (fetched.code !== 0) throw new Error(`failed to fetch ${suite.repo}`);
-    const checked = await run("git", ["-C", dir, "checkout", "--detach", "FETCH_HEAD"], work);
-    if (checked.code !== 0) throw new Error(`failed to checkout ${suite.id}`);
-  }
-  // HEAD alone says nothing about edited or added test files. npm install rewrites package-lock.json.
-  const status = await run("git", ["-C", dir, "status", "--porcelain"], work);
-  const changed = status.output.split("\n").filter((line) => line && line !== " M package-lock.json");
-  if (status.code !== 0 || changed.length > 0) {
-    throw new Error(`${dir} differs from the pinned commit. Delete it to fetch a clean copy:\n${changed.join("\n")}`);
+  await fetchPinned(dir, suite.repo, suite.commit);
+  // The lockfile decides which code gets installed. Earlier versions of this runner let npm rewrite it.
+  await run("git", ["-C", dir, "checkout", "--", "package-lock.json"], work);
+  await refuseChanges(dir);
+  if (suite.id === "vc-di-ecdsa") {
+    const vectors = join(dir, "tests/input/vc-di-ecdsa");
+    await fetchPinned(vectors, ecdsaVectors.repo, ecdsaVectors.commit);
+    await refuseChanges(vectors);
   }
   if (process.env.VC_SUITE_SKIP_INSTALL !== "1") {
-    const installed = await run("npm", ["install", "--no-audit", "--no-fund"], dir);
-    if (installed.code !== 0) throw new Error(`npm install failed for ${suite.id}`);
+    // The pinned commits contain complete lockfiles, which also fix the two packages that come from GitHub.
+    const installed = await run("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], dir);
+    if (installed.code !== 0) throw new Error(`npm ci failed for ${suite.id}`);
   }
   return dir;
 }
@@ -157,7 +177,8 @@ try {
     await writeFile(join(dir, "localConfig.cjs"), localConfig(base, started.eddsaDid, started.ecdsaDid));
     await mkdir(join(dir, "reports"), { recursive: true });
     await rm(join(dir, "reports/index.json"), { force: true });
-    const result = await run("npm", ["test"], dir);
+    // Without this flag, a "pretest" script would replace a locked package with the current state of its main branch.
+    const result = await run("npm", ["test", "--ignore-scripts"], dir);
     await copyReport(dir, suite.id);
     await writeFile(join(reportRoot, suite.id, "mocha.log"), result.output);
     const report = JSON.parse(await readFile(join(reportRoot, suite.id, "index.json"), "utf8")) as {

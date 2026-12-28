@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { ManualClock, digestPrefixed, keyFromSeed, signRequest } from "@rwaix/protocol";
 import { ReferenceService } from "@rwaix/sdk";
-import { journalLength, loadDocument, openPglite, openPostgres, saveDocument } from "../src/index.js";
+import { journalLength, loadDocument, openPglite, openPostgres, saveDocument, trimJournal } from "../src/index.js";
 
 test("a failed journal entry rolls back both document inserts and updates", async (t) => {
   const sql = await openPglite();
@@ -27,6 +27,17 @@ test("a failed journal entry rolls back both document inserts and updates", asyn
     { recorded_at: now, action: "create", doc_id: "existing", body: { version: 1 } },
     { recorded_at: now, action: "update", doc_id: "existing", body: { version: 2 } },
   ]);
+});
+
+test("trimming the journal keeps the newest entries and every document", async (t) => {
+  const sql = await openPglite();
+  t.after(() => sql.close());
+  assert.equal(await trimJournal(sql, 3), 0);
+  for (let i = 1; i <= 5; i++) await saveDocument(sql, "service", `d${i}`, { i }, "2026-10-11T00:00:00Z", "create");
+  assert.equal(await trimJournal(sql, 5), 5);
+  assert.equal(await trimJournal(sql, 3), 3);
+  assert.deepEqual((await sql.query("SELECT doc_id FROM journal ORDER BY seq")).map((row) => row.doc_id), ["d3", "d4", "d5"]);
+  assert.deepEqual(await loadDocument(sql, "service", "d1"), { i: 1 });
 });
 
 test("a lost idle Postgres connection does not end the process", async (t) => {

@@ -185,3 +185,25 @@ test("every place that names the schema release names the same one", () => {
   }
   assert.match(read("VERSION"), new RegExp(`^schema release ${SCHEMA_RELEASE}$`, "m"));
 });
+
+test("small input reports every error, and large input stops at the first one", () => {
+  const refusal = (nodes: unknown[], extra = {}) => {
+    try {
+      validateBySchemaId("rwaix.evidence.graph.v1", { schemaId: "rwaix.evidence.graph.v1", graphId: "g", nodes, edges: [], ...extra });
+    } catch (error) {
+      assert.ok(error instanceof ProtocolError);
+      return error;
+    }
+    throw new Error("accepted");
+  };
+  // The unknown field decides the code, although it is not the only error.
+  const small = refusal([{}], { surplus: 1 });
+  assert.equal(small.code, "UNKNOWN_FIELD");
+  assert.equal(small.message.split("; ").length, 6);
+
+  const large = refusal(Array.from({ length: 20_000 }, () => ({})));
+  assert.equal(large.code, "SCHEMA_INVALID");
+  assert.ok(large.message.length < 200, `${large.message.length} characters`);
+  const node = { nodeId: "n", nodeType: "OBSERVATION", sourceId: "s", controllerId: "c", contentDigest: digestPrefixed({}) };
+  assert.equal(refusal([...Array.from({ length: 5_000 }, () => node), { ...node, surplus: 1 }]).code, "UNKNOWN_FIELD");
+});

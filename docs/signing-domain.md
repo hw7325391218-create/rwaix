@@ -32,6 +32,12 @@ Verification rejects a header that is not this domain or that lists critical ext
 
 Idempotency slot is signer, action, and idempotency key, bound to the canonical request digest. The same key with a different digest is `IDEMPOTENCY_CONFLICT`. The check happens before nonce and deadline, so a retry returns the stored success. A failed call does not store an idempotency record; the nonce is still consumed.
 
+## Object and stream IDs
+
+An ID goes to whoever uses it first, so others can take one that they can guess. An ID that is a signer reference, or that starts with one and a colon, belongs to that signer: only the key `p256:02ab…` can use `p256:02ab…:deliveries`. For an object the controller has to match, and for a trade event the actor. Otherwise the service answers `UNAUTHORIZED`.
+
+`ObjectRegistry` has the same choice on chain. `registerNamed(name)` derives an ID from the caller's address that nobody else can register. `register` takes any other ID.
+
 ## EIP-712 Action
 
 ```
@@ -70,4 +76,4 @@ An event whose sequence is ahead of the stream head is `HELD_FOR_RECONCILE`. An 
 
 ## 签名域（摘要）
 
-服务请求使用 JWS ES256，签的是规范化后的 `rwaix.signing.v1` 信封。EIP-712 的 Action 摘要与合约一致，用于链上复核；它本身不能防重放。防重放靠 nonce、deadline 和幂等键。`effectiveAt` 由事件声明，`recordedAt` 由服务时钟写入，二者不能合并。
+服务请求使用 JWS ES256，签的是规范化后的 `rwaix.signing.v1` 信封。以签名者引用（`p256:…`）开头的对象或流 ID 只属于该签名者，其他 ID 先到先得。EIP-712 的 Action 摘要与合约一致，用于链上复核；它本身不能防重放。防重放靠 nonce、deadline 和幂等键。`effectiveAt` 由事件声明，`recordedAt` 由服务时钟写入，二者不能合并。

@@ -33,6 +33,15 @@ export function localResolver(extra: Record<string, DidDocument> = {}): DidResol
   };
 }
 
+/** The keys that may sign for a DID, as `p256:` signer references. */
+export function issuerKeys(resolver: DidResolver, did: string): string[] {
+  const document = resolver.resolve(did);
+  if (!document) throw new ProtocolError("NOT_FOUND", "issuer did");
+  const methods = document.verificationMethod.filter((method) => document.assertionMethod.includes(method.id));
+  if (methods.length === 0) throw new ProtocolError("NOT_FOUND", "verification method");
+  return methods.map((method) => `p256:${Buffer.from(publicKeyFromDidKey(`did:key:${method.publicKeyMultibase}`)).toString("hex")}`);
+}
+
 export function issueCredential(key: P256Key, issuerDid: string, credential: VerifiableCredential): string {
   if (credential.issuer !== issuerDid) throw new ProtocolError("SCHEMA_INVALID", "vc issuer");
   return signJws(key, credential);
@@ -52,12 +61,9 @@ export function verifyCredential(jws: string, resolver: DidResolver, atTime?: st
     throw new ProtocolError("SCHEMA_INVALID", "vc type");
   }
   const signer = verifyJws(jws, credential);
-  const document = resolver.resolve(credential.issuer);
-  if (!document) throw new ProtocolError("NOT_FOUND", "issuer did");
-  const methods = document.verificationMethod.filter((method) => document.assertionMethod.includes(method.id));
-  if (methods.length === 0) throw new ProtocolError("NOT_FOUND", "verification method");
-  const keys = methods.map((method) => `p256:${Buffer.from(publicKeyFromDidKey(`did:key:${method.publicKeyMultibase}`)).toString("hex")}`);
-  if (!keys.includes(signer)) throw new ProtocolError("SIGNATURE_INVALID", "vc signer does not match the DID document");
+  if (!issuerKeys(resolver, credential.issuer).includes(signer)) {
+    throw new ProtocolError("SIGNATURE_INVALID", "vc signer does not match the DID document");
+  }
   if (atTime !== undefined) {
     for (const time of [atTime, credential.validFrom, credential.validUntil]) assertIso(time);
     if (atTime < credential.validFrom || atTime > credential.validUntil) throw new ProtocolError("EXPIRED", "vc is outside its validity period");

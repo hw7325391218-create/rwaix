@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import dns from "node:dns/promises";
 import { request } from "node:http";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { DataIntegrityProof } from "@digitalbazaar/data-integrity";
 import { cryptosuite as ecdsaRdfc2019 } from "@digitalbazaar/ecdsa-rdfc-2019-cryptosuite";
 import { cryptosuite as eddsaRdfc2022 } from "@digitalbazaar/eddsa-rdfc-2022-cryptosuite";
@@ -12,6 +11,7 @@ import jsigs from "jsonld-signatures";
 import { issueWithSuite, loadIssuers, startVcApi, verifyCredentialDocument, verifyPresentationDocument } from "../src/index.js";
 import { documentLoader } from "../src/loader.js";
 import { prepareCredential } from "../src/validate.js";
+import { resolveTo, serve } from "./support.js";
 
 const unsigned = {
   "@context": ["https://www.w3.org/ns/credentials/v2"],
@@ -39,10 +39,6 @@ async function signProof(document: ReturnType<typeof credential>, proof: Record<
     purpose: new jsigs.purposes.AssertionProofPurpose(), documentLoader,
   });
   return created;
-}
-
-function resolveTo(t: TestContext, ...addresses: string[]) {
-  return t.mock.method(dns, "lookup", async () => addresses.map((address) => ({ address, family: address.includes(":") ? 6 : 4 })));
 }
 
 test("eddsa and ecdsa did:key issuers round-trip a VC DM 2 credential", async () => {
@@ -172,39 +168,37 @@ test("relatedResource hashes streamed data once and checks both digest formats o
   const digestSRI = `sha384-${createHash("sha384").update("abc").digest("base64")}`;
   const digestMultibase = `u${createHash("sha256").update("abc").digest("base64url")}`;
   resolveTo(t, "203.0.113.7");
-  const stub = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
-    assert.equal(init.redirect, "error");
-    assert.ok(init.signal);
-    return new Response("abc");
-  });
+  const { urls } = await serve(t, (_request, response) => { response.write("a"); response.end("bc"); });
   const check = (sri: string, multi: string) => prepareCredential({
     ...unsigned, relatedResource: { id, digestSRI: sri, digestMultibase: multi },
   }, "did:example:issuer");
   await check(digestSRI, digestMultibase);
   await assert.rejects(check("wrong", digestMultibase), /digestSRI does not match/);
   await assert.rejects(check(digestSRI, "wrong"), /digestMultibase does not match/);
-  assert.equal(stub.mock.callCount(), 1);
+  assert.equal(urls.length, 1);
   for (let i = 0; i < 64; i++) {
     await prepareCredential({ ...unsigned, relatedResource: { id: `${id}/${i}`, digestSRI } }, "did:example:issuer");
   }
   await check(digestSRI, digestMultibase);
-  assert.equal(stub.mock.callCount(), 66, "oldest entry was evicted");
+  assert.equal(urls.length, 66, "oldest entry was evicted");
 });
 
 test("relatedResource cancels oversized streams and bounds per-credential requests", async (t) => {
-  let cancelled = false;
   resolveTo(t, "203.0.113.7");
-  const stub = t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
-    pull(controller) { controller.enqueue(new Uint8Array(250_001)); },
-    cancel() { cancelled = true; },
-  })));
+  let closed: () => void;
+  const cancelled = new Promise<void>((resolve) => { closed = resolve; });
+  const { urls } = await serve(t, (_request, response) => {
+    const send = () => { while (response.write(Buffer.alloc(250_001))) { /* The body never ends. */ } };
+    response.on("drain", send).on("close", () => closed());
+    send();
+  });
   const resource = { id: "https://resource.example/large", digestSRI: "wrong" };
   const check = (relatedResource: unknown) => prepareCredential({ ...unsigned, relatedResource }, "did:example:issuer");
   await assert.rejects(check(Array(17).fill(resource)), /too many related resources/);
   await assert.rejects(check({ ...resource, id: "http://resource.example/" }), /must be https/);
   await assert.rejects(check(resource), /too large/);
-  assert.ok(cancelled);
-  assert.equal(stub.mock.callCount(), 1);
+  await cancelled;
+  assert.equal(urls.length, 1);
 });
 
 test("both suites sign the RDFC-1.0 canonical form, including escaped control characters", async () => {
@@ -238,9 +232,17 @@ test("both suites sign the RDFC-1.0 canonical form, including escaped control ch
 function base58(text: string): Uint8Array {
   let value = 0n;
   for (const char of text) value = value * 58n + BigInt("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".indexOf(char));
-  const hex = value.toString(16);
-  return Uint8Array.from(Buffer.from(hex.padStart(hex.length + (hex.length % 2), "0"), "hex"));
+  const hex = value === 0n ? "" : value.toString(16);
+  // Every leading "1" stands for a zero byte. About one signature in 128 starts with one.
+  const zeros = text.length - text.replace(/^1+/, "").length;
+  return Uint8Array.from([...Buffer.alloc(zeros), ...Buffer.from(hex.padStart(hex.length + (hex.length % 2), "0"), "hex")]);
 }
+
+test("the base58 helper of these tests keeps leading zero bytes", () => {
+  assert.deepEqual(base58("1112"), Uint8Array.from([0, 0, 0, 1]));
+  assert.deepEqual(base58("11"), Uint8Array.from([0, 0]));
+  assert.deepEqual(base58("5Q"), Uint8Array.from([255]));
+});
 
 const IDS = { "@type": "@id" };
 /** Blank nodes that all link to one another. */
@@ -372,7 +374,7 @@ test("a chained proof is checked together with the proofs it names", async () =>
 
 test("relatedResource accepts every digest form in the specifications and requires all of them to match", async (t) => {
   resolveTo(t, "203.0.113.7");
-  t.mock.method(globalThis, "fetch", async () => new Response("abc"));
+  await serve(t, (_request, response) => { response.end("abc"); });
   const digest = (name: string) => createHash(name).update("abc").digest();
   const sri = (name: string) => `${name}-${digest(name).toString("base64")}`;
   const check = (digests: Record<string, unknown>) =>
@@ -392,21 +394,27 @@ test("relatedResource accepts every digest form in the specifications and requir
 });
 
 test("relatedResource does not reach internal addresses", async (t) => {
-  const fetched = t.mock.method(globalThis, "fetch", async () => new Response("abc"));
+  const { urls } = await serve(t, (_request, response) => { response.end("abc"); });
   const digestSRI = `sha384-${createHash("sha384").update("abc").digest("base64")}`;
   const check = (id: string) => prepareCredential({ ...unsigned, relatedResource: { id, digestSRI } }, "did:example:issuer");
-  for (const host of ["127.0.0.1", "127.1", "0x7f000001", "10.1.2.3", "172.31.0.1", "192.168.1.1", "169.254.169.254", "0.0.0.0", "100.64.0.1", "[::1]", "[::]", "[fd00::1]", "[fe80::1]", "[::ffff:10.0.0.1]"]) {
+  const internal = ["127.0.0.1", "127.1", "0x7f000001", "10.1.2.3", "172.31.0.1", "192.168.1.1", "169.254.169.254", "0.0.0.0", "100.64.0.1", "[::1]", "[::]", "[fd00::1]", "[fe80::1]", "[::ffff:10.0.0.1]"];
+  // Addresses that lead to internal IPv4 addresses through a gateway: NAT64 and 6to4.
+  internal.push("[64:ff9b::10.0.0.1]", "[64:ff9b::a9fe:a9fe]", "[64:ff9b:1::a00:1]", "[2002:a00:1::1]");
+  for (const host of internal) {
     await assert.rejects(check(`https://${host}/`), /not public/, host);
   }
   const lookup = resolveTo(t, "203.0.113.7", "10.0.0.5");
   await assert.rejects(check("https://mixed.example/"), /not public/);
-  assert.equal(fetched.mock.callCount(), 0);
-  // 198.18.0.0/15 is what a local DNS proxy returns for a public name. A failed lookup is left to fetch.
-  lookup.mock.mockImplementation(async () => [{ address: "198.18.4.53", family: 4 }]);
-  await check("https://proxied.example/");
+  // Without an address that was checked, there is nothing to connect to.
   lookup.mock.mockImplementation(async () => { throw new Error("ENOTFOUND"); });
-  await check("https://unresolved.example/");
-  assert.equal(fetched.mock.callCount(), 2);
+  await assert.rejects(check("https://unresolved.example/"), /ENOTFOUND/);
+  assert.deepEqual(urls, []);
+  // 198.18.0.0/15 is what a local DNS proxy returns for a public name. A public IPv4 address behind NAT64 is fine too.
+  for (const address of ["198.18.4.53", "64:ff9b::cb00:7107"]) {
+    lookup.mock.mockImplementation(async () => [{ address, family: address.includes(":") ? 6 : 4 }]);
+    await check(`https://proxied-${urls.length}.example/`);
+  }
+  assert.equal(urls.length, 2);
 });
 
 test("requests with invalid UTF-8 or a non-string date are refused", async (t) => {

@@ -20,6 +20,9 @@ contract ObjectRegistry is Roles {
         address controller;
     }
 
+    /// @notice IDs that start with this belong to one controller. Nobody else can register them.
+    bytes8 public constant NAMED_PREFIX = bytes8(keccak256("rwaix.registry.named"));
+
     mapping(bytes32 => Object) public objects;
     mapping(bytes32 => mapping(uint64 => bytes32)) public versionDigest;
     /// @notice True while someone other than the controller has suspended the object. The controller cannot end that.
@@ -28,6 +31,7 @@ contract ObjectRegistry is Roles {
     error BadTransition(Lifecycle from, Lifecycle to);
     error VersionConflict();
     error UnknownObject();
+    error ReservedId();
 
     event ObjectRegistered(bytes32 indexed id, address controller);
     event VersionPublished(bytes32 indexed id, uint64 version, bytes32 digest);
@@ -40,12 +44,25 @@ contract ObjectRegistry is Roles {
         _grant(PAUSER, admin);
     }
 
+    /// @notice The ID that `registerNamed` gives to an object of `controller`.
+    function namedId(address controller, bytes32 name) public pure returns (bytes32) {
+        return bytes32(NAMED_PREFIX) | (keccak256(abi.encode(controller, name)) >> 64);
+    }
+
     /// @dev Any account may register an object it controls. No DCNFT or $RWAIX balance is read.
+    ///      The ID goes to whoever registers it first. Use `registerNamed` if others could guess it.
     function register(bytes32 id, address controller) external whenNotPaused {
         if (objects[id].state != Lifecycle.None) revert VersionConflict();
         if (controller != msg.sender && !hasRole[REGISTRAR][msg.sender]) revert Unauthorized(REGISTRAR);
-        objects[id] = Object(Lifecycle.Draft, 0, controller);
-        emit ObjectRegistered(id, controller);
+        if (bytes8(id) == NAMED_PREFIX) revert ReservedId();
+        _create(id, controller);
+    }
+
+    /// @notice Registers an object under an ID that only the caller can take.
+    function registerNamed(bytes32 name) external whenNotPaused returns (bytes32 id) {
+        id = namedId(msg.sender, name);
+        if (objects[id].state != Lifecycle.None) revert VersionConflict();
+        _create(id, msg.sender);
     }
 
     function publish(bytes32 id, uint64 version, bytes32 digest) external whenNotPaused {
@@ -80,6 +97,11 @@ contract ObjectRegistry is Roles {
     /// @notice Open verification path. Token holdings are irrelevant.
     function verificationOpen(address) external pure returns (bool) {
         return true;
+    }
+
+    function _create(bytes32 id, address controller) internal {
+        objects[id] = Object(Lifecycle.Draft, 0, controller);
+        emit ObjectRegistered(id, controller);
     }
 
     function _allowed(Lifecycle from, Lifecycle to) internal pure returns (bool) {

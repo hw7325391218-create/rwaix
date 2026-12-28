@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { creationCode, redactRpc, resolveNetwork, verifyDeployment } from "../src/index.js";
 
@@ -121,4 +123,91 @@ test("issuance deploy script refuses private keys and forge's interactive key pr
     assert.match(stderr, message);
     assert.doesNotMatch(stdout + stderr, /0xsecret/, "the script printed a key it was given");
   }
+});
+
+/** Runs a command in a terminal of its own and types its input there. `pty.spawn` does not return on every system. */
+const IN_A_TERMINAL = `
+import os, pty, sys
+pid, terminal = pty.fork()
+if pid == 0: os.execvp(sys.argv[1], sys.argv[1:])
+os.write(terminal, sys.stdin.buffer.read())
+while True:
+    try: data = os.read(terminal, 4096)
+    except OSError: break
+    if not data: break
+    os.write(1, data)
+sys.exit(os.waitpid(pid, 0)[1] >> 8)
+`;
+
+/** Runs a deployment script with stand-ins for Foundry. They note how they are called and use no network. */
+function withStandIns(script: string, args: string[], env: NodeJS.ProcessEnv, typed?: string) {
+  const dir = mkdtempSync(join(tmpdir(), "rwaix-stand-ins-"));
+  const note = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8") : "");
+  try {
+    for (const name of ["anvil", "cast", "forge"]) {
+      writeFileSync(join(dir, name), `#!/usr/bin/env bash
+echo "${name} $*" >> "${dir}/calls"
+echo "\${RWAIX_RPC_URL:-} \${RWAIX_FORK_RPC_URL:-} \${RWAIX_MAINNET_CONFIRMATION:-}" >> "${dir}/environment"
+# Like the real one, a local node answers only after it has started.
+[[ "$*" != "chain-id --rpc-url http://127.0.0.1:"* ]] || grep -q "^anvil " "${dir}/calls" || exit 1
+case "$1" in chain-id) echo "$CHAIN" ;; inspect | abi-encode) echo 0x00 ;; estimate | gas-price) echo 1 ;; esac
+`, { mode: 0o755 });
+    }
+    const command = ["bash", `contracts/script/${script}.sh`, ...args];
+    // The script reads the typed words from a terminal only.
+    if (typed !== undefined) command.unshift("python3", "-c", IN_A_TERMINAL);
+    const { PATH, HOME } = process.env;
+    const options = { encoding: "utf8", input: typed ?? "", env: { HOME, PATH: `${dir}:${PATH}`, CHAIN: "31337", ...env }, timeout: 10_000 } as const;
+    const { status, stdout, stderr } = spawnSync(command[0]!, command.slice(1), options);
+    return { status, output: stdout + stderr, calls: note("calls"), environment: note("environment") };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("the deployment scripts give Foundry the name of the RPC endpoint, never its URL", () => {
+  const url = "https://rpc.invalid/v2/ACCESS-KEY";
+  const names = readFileSync("contracts/foundry.toml", "utf8");
+  assert.match(names, /^issuance = "\$\{RWAIX_RPC_URL\}"$/m);
+  assert.match(names, /^fork = "\$\{RWAIX_FORK_RPC_URL\}"$/m);
+
+  for (const variable of ["RWAIX_RPC_URL", "CHAIN_A_RPC"]) {
+    const run = withStandIns("deploy-issuance", ["--ledger"], { [variable]: url, RWAIX_ADMIN: admin }, "DEPLOY\n");
+    assert.equal(run.status, 0, run.output);
+    assert.match(run.calls, /^cast chain-id --rpc-url issuance$/m);
+    assert.match(run.calls, /^cast gas-price --rpc-url issuance$/m);
+    assert.equal(run.calls.match(/^cast estimate --rpc-url issuance /gm)?.length, 2);
+    assert.match(run.calls, new RegExp(`^forge script script/DeployIssuance.s.sol --rpc-url issuance --broadcast --slow --sender ${admin} --ledger$`, "m"));
+    assert.ok(run.environment.trimEnd().split("\n").every((line) => line.split(" ")[0] === url), "every call finds the URL in the environment");
+    assert.doesNotMatch(run.calls + run.output, /ACCESS-KEY/);
+  }
+
+  const fork = withStandIns("fork-dry-run", [], { RWAIX_FORK_RPC_URL: url });
+  assert.match(fork.output, /fork chain id is 31337, expected 1/);
+  assert.match(fork.calls, /^anvil --fork-url fork --port 18545 --silent$/m);
+  assert.doesNotMatch(fork.calls + fork.output, /ACCESS-KEY/);
+});
+
+test("the issuance script reaches mainnet only with the opt-in, a terminal and both typed words", () => {
+  const env = { RWAIX_NETWORK: "mainnet", RWAIX_RPC_URL: "https://rpc.invalid", RWAIX_ADMIN: admin, CHAIN: "1" };
+  const optIn = { ...env, RWAIX_MAINNET_OPT_IN: "1" };
+  const closed = withStandIns("deploy-issuance", ["--ledger"], env, "MAINNET\nDEPLOY\n");
+  assert.deepEqual([closed.status, closed.calls], [2, ""]);
+  assert.match(closed.output, /RWAIX_MAINNET_OPT_IN=1/);
+
+  for (const [run, message] of [
+    [withStandIns("deploy-issuance", ["--ledger"], optIn), /without a typed confirmation on a terminal/],
+    [withStandIns("deploy-issuance", ["--ledger"], optIn, "mainnet\nDEPLOY\n"), /confirmation was not MAINNET; nothing was broadcast/],
+    [withStandIns("deploy-issuance", ["--ledger"], optIn, "MAINNET\nyes\n"), /confirmation was not DEPLOY; nothing was broadcast/],
+    [withStandIns("deploy-issuance", ["--ledger"], { ...optIn, CHAIN: "31337" }, "MAINNET\nDEPLOY\n"), /does not match mainnet/],
+  ] as const) {
+    assert.equal(run.status, 2, run.output);
+    assert.match(run.output, message);
+    assert.doesNotMatch(run.calls, /^forge script/m);
+  }
+
+  const confirmed = withStandIns("deploy-issuance", ["--trezor"], optIn, "MAINNET\nDEPLOY\n");
+  assert.equal(confirmed.status, 0, confirmed.output);
+  assert.match(confirmed.calls, /^forge script .* --trezor$/m);
+  assert.match(confirmed.environment.trimEnd().split("\n").at(-1)!, / MAINNET$/);
 });

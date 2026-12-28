@@ -22,6 +22,20 @@ That starts:
 
 Inside the API container the process listens on `0.0.0.0` so Docker can publish it. The publish address on the host is `127.0.0.1`. A process started with `pnpm start` binds `127.0.0.1` directly and uses embedded PGlite under `data/pglite` unless `DATABASE_URL` is set.
 
+The server in the API container runs as the user `node` (uid 1000), without capabilities and on a read-only file system. It stores everything in Postgres. `/tmp` is up to 256 MB of memory. After a start, check the running stack:
+
+```bash
+deploy/check-stack.sh
+```
+
+The script checks the rights of the process, the database, the deploy page, the VC-API and a clean stop. It adds one scenario run to the journal and restarts the API once. CI runs it on every push.
+
+Without compose and without `DATABASE_URL`, the image keeps its database in `/app/data`. A new named volume works there. A host directory, or a volume that an older image filled as root, first has to belong to uid 1000:
+
+```bash
+docker run --rm --user root --entrypoint chown -v VOLUME:/app/data IMAGE -R node:node /app/data
+```
+
 Ubuntu install, still paper/test only:
 
 ```bash
@@ -43,6 +57,20 @@ sudo systemctl enable --now rwaix.service
 
 The unit is `Type=oneshot` with `RemainAfterExit=yes`. It runs `docker compose up -d --build` at boot and `docker compose down` on stop.
 
+## Image versions
+
+The Foundry images are pinned to the release that CI tests. The tag `stable` does not follow the releases: on 2026-12-28 it still pointed to an image from December 2025. The release is named in two workflows, two Dockerfiles and the compose file. Change all of them together. A test compares them.
+
+The images for Node, Postgres and Caddy follow their major version, so a rebuild can bring security fixes. Docker does not look for a newer image by itself:
+
+```bash
+docker compose -f deploy/docker-compose.yml build --pull
+docker compose -f deploy/docker-compose.yml pull postgres
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+They are not pinned to digests, because a digest keeps security fixes out until somebody changes it. To pin them, turn on Dependabot for `docker` and `docker-compose` at the same time. It opens pull requests on its own, so this repository does not turn it on.
+
 ## Database password and public DID
 
 Compose reads these from the shell or from a `.env` file in the working directory. Unset values keep the local defaults.
@@ -53,6 +81,8 @@ Compose reads these from the shell or from a `.env` file in the working director
 | `POSTGRES_PASSWORD` | `rwaix` | Postgres password and the password in `DATABASE_URL` |
 | `POSTGRES_DB` | `rwaix` | Database name |
 | `DID_AUTHORITY` | `127.0.0.1:8787` | Host, `host:port`, or `host:path` passed to `did:web` |
+| `RWAIX_JOURNAL_KEEP` | keep all | Number of journal entries to keep. The server deletes older ones when it starts and after each scenario run. The saved documents stay. |
+| `RWAIX_VC_...` | off | Restrictions for the VC-API, listed in `docs/interop/README.md` under "Restricting the service". The size limits under "HTTP limits" always apply. |
 
 Compose uses the same password for Postgres initialization and `DATABASE_URL`. Choose a strong password using only ASCII letters, digits, `-`, `.`, `_`, and `~`. Avoid percent encoding in `POSTGRES_PASSWORD` because the URL parser decodes escapes while Postgres stores them literally.
 
@@ -98,6 +128,10 @@ location = /app.css {
 
 The VC-API is a separate path. This block is a proposal for a later host change. Compose, Caddy, and `install-ubuntu.sh` do not install it, and nothing here binds `0.0.0.0`. The route is unauthenticated so a W3C test harness can `POST` without a credential. It proxies to the paper server, which already mounts `/vc-api/` on `127.0.0.1`.
 
+`deploy/nginx/vc-api-limits.conf` is the same location with a request rate, a connection limit and timeouts. One run of the three W3C suites fits into its burst. If you also set `RWAIX_VC_REQUESTS_PER_MINUTE`, set `RWAIX_VC_CLIENT_ADDRESS_HEADER=X-Real-IP` with it, or all callers behind nginx share one limit. CI checks the example with a real nginx.
+
+The API container reaches out to Postgres, to Anvil, and for the VC-API to the HTTPS hosts of related resources and status lists. `RWAIX_VC_FETCH=0` turns the last part off and `RWAIX_VC_FETCH_ORIGINS` limits it. A rule in the host's firewall that enforces the same is a useful second barrier. This repository does not set one up.
+
 | Browser path | Upstream |
 | --- | --- |
 | `/vc-api/` | `http://127.0.0.1:8787/vc-api/` |
@@ -135,7 +169,7 @@ DATABASE_URL="postgres://${POSTGRES_USER:-rwaix}:${POSTGRES_PASSWORD:-rwaix}@127
 
 The script takes the password out of the URL and passes it to `pg_dump` in the environment, so other users of the host cannot read it in the process list. That covers `postgres://user:password@host/db`, not a `?password=` parameter.
 
-Without `DATABASE_URL`, stop the API before archiving the PGlite directory. The script publishes the archive or dump only after the write succeeds. Restore a Postgres dump with `psql`. For PGlite, keep the API stopped, preserve the old directory separately and unpack the archive into the parent of `DATA_DIR` (default `data/`). A restore brings back the journal.
+Without `DATABASE_URL`, stop the API before archiving the PGlite directory. The script publishes the archive or dump only after the write succeeds. Restore a Postgres dump with `psql`. For PGlite, keep the API stopped, preserve the old directory separately and unpack the archive into the parent of `DATA_DIR` (default `data/`). A restore brings back the journal. Make a backup before you set `RWAIX_JOURNAL_KEEP` for the first time, because the next start deletes the older entries.
 
 ## Account recovery
 
@@ -143,7 +177,13 @@ The recovery flow is in `@rwaix/identity`. A guardian can propose recovery. Exec
 
 ## Bridge and 4337
 
-`forge test --root contracts` checks the lock/mint pair and the local entrypoint. One lock mints once: a second relay of the same source chain and lock id reverts, also with another recipient or amount. `Deploy.s.sol` grants `MINTER` on the chain `31338` test token to the remote contract, and only the deployer holds the bridge role that can relay. There is no long-running relayer or light client. The local entrypoint checks session expiry and a scope label. The label does not constrain the call target, value or data. Use disposable local accounts only.
+`forge test --root contracts` checks the lock/mint pair and the local entrypoint. One lock mints once: a second relay of the same source chain and lock id reverts, also with another recipient or amount. `Deploy.s.sol` grants `MINTER` on the chain `31338` test token to the remote contract, and only the deployer holds the bridge role that can relay. There is no long-running relayer or light client. The local entrypoint checks session expiry and a session scope.
+
+- In `SimpleAccount`, which `Deploy.s.sol` deploys, the scope is only a label. It does not constrain the call target, value or data.
+- In `ScopedAccount`, the scope is the hash of one contract and one function. The session key can call nothing else and cannot send value. The arguments are not limited, so a scope for `transfer` allows every recipient and amount.
+- `handleOp` reverts as a whole when the call fails, so anyone can send the same operation again until it expires. `handleOpOnce` uses the operation up. The signer chooses that by signing another hash, which includes the gas limit.
+
+Use disposable local accounts only.
 
 ## What to do when something is wrong
 
@@ -181,14 +221,17 @@ contracts/script/deploy-issuance.sh --ledger
 Then check the empty shells and start the follower:
 
 ```bash
-cast call "$RWAIX_TOKEN_ADDRESS" "totalSupply()(uint256)" --rpc-url "$RWAIX_RPC_URL"
-cast call "$RWAIX_TOKEN_ADDRESS" "issuanceEnabled()(bool)" --rpc-url "$RWAIX_RPC_URL"
-cast call "$RWAIX_DCNFT_ADDRESS" "issuanceEnabled()(bool)" --rpc-url "$RWAIX_RPC_URL"
 export RWAIX_TOKEN_ADDRESS='0xDeployedRwaix'
 export RWAIX_DCNFT_ADDRESS='0xDeployedDcnft'
+export ETH_RPC_URL="$RWAIX_RPC_URL"
+cast call "$RWAIX_TOKEN_ADDRESS" "totalSupply()(uint256)"
+cast call "$RWAIX_TOKEN_ADDRESS" "issuanceEnabled()(bool)"
+cast call "$RWAIX_DCNFT_ADDRESS" "issuanceEnabled()(bool)"
 export RWAIX_MAINNET_CONFIRMATION=MAINNET
 pnpm start
 ```
+
+`cast` reads `ETH_RPC_URL`, so the URL does not appear on a command line, where every local user could read a key in it. For the same reason the two scripts pass Foundry only the name that the URL has in `contracts/foundry.toml`. Do not replace that name by `ETH_RPC_URL`: `forge script` does not read the variable and then only simulates, without an error. Forge keeps a copy of the URL under `contracts/cache/`, readable for your account only.
 
 Expect supply `0` and issuance `false`. Do not call `enableIssuance` and do not grant `MINTER` or `REGISTRAR` without legal and compliance sign-off.
 

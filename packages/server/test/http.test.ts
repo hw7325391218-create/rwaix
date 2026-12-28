@@ -155,6 +155,24 @@ test("paper UI serves the NFT trade first and keeps static files intact", async 
   }
 });
 
+test("one request cannot break the server for the others", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "rwaix-shared-"));
+  const started = await start({ host: "127.0.0.1", port: 0, databaseUrl: "", dataDir });
+  t.after(async () => { started.server.close(); await started.closed; await rm(dataDir, { recursive: true, force: true }); });
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`http://${started.host}:${started.port}${path}`, { method: "POST", body: JSON.stringify(body) });
+    await response.text();
+    return response.status;
+  };
+  const issue = (context: unknown[], more: object = {}) => post("/vc-api/credentials/issue", { credential: { "@context": ["https://www.w3.org/ns/credentials/v2", ...context], type: ["VerifiableCredential"], credentialSubject: { id: "did:example:s", ...more } } });
+  // This id resolves to "__proto__", which jsonld would use as the key of an object.
+  assert.equal(await issue([{ "@base": "x", link: { "@id": "urn:x:link", "@type": "@id" } }], { link: "./__proto__" }), 400);
+  assert.equal(await issue([]), 200);
+  assert.equal(await post("/api/scenarios/cross/run", {}), 200);
+  // Even a key that no check knows about cannot reach the prototype of all objects.
+  assert.throws(() => Object.assign(Object.prototype, { broken: true }), TypeError);
+});
+
 test("SIGTERM closes the server and keeps the journal", async (t) => {
   const dataDir = await mkdtemp(join(tmpdir(), "rwaix-stop-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
@@ -201,4 +219,36 @@ test("both servers start when their path leads through a symlink", async (t) => 
     await exited;
     assert.match(String(output), /^RWAIX .* http:\/\/127\.0\.0\.1:\d+/, script);
   }
+});
+
+test("the journal can be limited, and an open issuer with injected keys does not start", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "rwaix-keep-"));
+  const names = ["RWAIX_JOURNAL_KEEP", "RWAIX_VC_ECDSA_KEY_HEX", "RWAIX_VC_ISSUE_TOKEN", "RWAIX_VC_OPEN_ISSUER"] as const;
+  const before = names.map((name) => [name, process.env[name]] as const);
+  t.after(async () => {
+    for (const [name, value] of before) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  for (const name of names) delete process.env[name];
+  process.env.RWAIX_JOURNAL_KEEP = "2";
+  const options = { host: "127.0.0.1", port: 0, databaseUrl: "", dataDir };
+  const started = await start(options);
+  const base = `http://${started.host}:${started.port}`;
+  for (let i = 0; i < 4; i++) await (await fetch(`${base}/api/scenarios/identity/run`, { method: "POST" })).text();
+  assert.equal((await (await fetch(`${base}/health`)).json() as { journal: number }).journal, 2);
+  started.server.close();
+  await started.closed;
+  process.env.RWAIX_JOURNAL_KEEP = "-1";
+  await assert.rejects(start(options), /RWAIX_JOURNAL_KEEP/);
+  delete process.env.RWAIX_JOURNAL_KEEP;
+
+  process.env.RWAIX_VC_ECDSA_KEY_HEX = "11".repeat(32);
+  await assert.rejects(start({ ...options, host: "0.0.0.0" }), /RWAIX_VC_ISSUE_TOKEN/);
+  process.env.RWAIX_VC_ISSUE_TOKEN = "test-token-with-32-characters-or-more";
+  const guarded = await start(options);
+  const refused = await fetch(`http://127.0.0.1:${guarded.port}/vc-api/credentials/issue`, { method: "POST", body: "{}" });
+  assert.equal(refused.status, 401);
+  await refused.text();
+  guarded.server.close();
+  await guarded.closed;
 });

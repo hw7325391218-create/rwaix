@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ManualClock, ProtocolError, keyFromSeed, signJws } from "@rwaix/protocol";
-import { AccountRecovery, base58btc, didDocument, didKey, didKeyEd25519, didKeyFromSigner, didWeb, issueCredential, localResolver, publicKeyFromDidKey, verifyCredential } from "../src/index.js";
+import { AccountRecovery, base58btc, didDocument, didKey, didKeyEd25519, didKeyFromSigner, didWeb, issueCredential, issuerKeys, localResolver, publicKeyFromDidKey, verifyCredential } from "../src/index.js";
 import { base58btcDecode } from "../src/did.js";
 
 test("did:key round-trips and did:web document publishes the same key", () => {
@@ -147,6 +147,10 @@ test("credential verification reports malformed input and checks keys and validi
   const document = { ...listed, verificationMethod: [other, ...listed.verificationMethod] };
   assert.equal(verifyCredential(signed, localResolver({ [issuer]: document })).signer, key.publicRef);
   assert.throws(() => verifyCredential(signed, localResolver({ [issuer]: { ...document, assertionMethod: [other.id] } })), { name: "ProtocolError", code: "SIGNATURE_INVALID" });
+
+  assert.deepEqual(issuerKeys(localResolver({ [issuer]: document }), issuer), [key.publicRef]);
+  assert.deepEqual(issuerKeys(localResolver(), did), [key.publicRef]);
+  assert.throws(() => issuerKeys(localResolver(), issuer), { name: "ProtocolError", code: "NOT_FOUND" });
 });
 
 test("base58 keeps leading zero bytes and did:key refuses oversized input", () => {

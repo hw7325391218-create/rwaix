@@ -11,8 +11,7 @@ if [[ -n "${PRIVATE_KEY:-}${FOUNDRY_PRIVATE_KEY:-}${MNEMONIC:-}" ]]; then
   exit 2
 fi
 
-FORK_URL="${RWAIX_FORK_RPC_URL:-}"
-if [[ -z "$FORK_URL" ]]; then
+if [[ -z "${RWAIX_FORK_RPC_URL:-}" ]]; then
   echo "Set RWAIX_FORK_RPC_URL to an Ethereum mainnet HTTP endpoint, then re-run." >&2
   echo "Example: RWAIX_FORK_RPC_URL=https://your-mainnet-endpoint contracts/script/fork-dry-run.sh" >&2
   exit 2
@@ -31,7 +30,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-anvil --fork-url "$FORK_URL" --port "$PORT" --silent &
+# "fork" is the name of RWAIX_FORK_RPC_URL in foundry.toml. The URL itself stays off the command line.
+anvil --fork-url fork --port "$PORT" --silent &
 ANVIL_PID=$!
 
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do

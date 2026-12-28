@@ -33,7 +33,7 @@ interface StoredGrant extends Omit<AgentGrant, "cap" | "delegated"> {
  * Section 14 constrained agent budget.
  * Child grants can only narrow tools, payees, assets, expiry, and amount.
  * Freezing a grant also stops every grant delegated from it.
- * Untrusted text is never read. OUTCOME_UNKNOWN keeps the reservation.
+ * Untrusted text is never read. OUTCOME_UNKNOWN keeps the reservation until it is resolved.
  */
 export class BudgetLedger {
   private readonly grants = new Map<string, StoredGrant>();
@@ -141,6 +141,15 @@ export class BudgetLedger {
     const grant = this.must(reservation.grantId);
     grant.reserved -= reservation.amount;
     reservation.state = "RELEASED";
+  }
+
+  /** Ends an unknown reservation, once it is known whether the amount was spent. The caller has checked who decides that. */
+  resolveUnknown(opId: string, spent: boolean): void {
+    const reservation = this.mustReservation(opId);
+    if (reservation.state !== "UNKNOWN") throw new ProtocolError("STATE_CONFLICT", reservation.state);
+    reservation.state = "RESERVED";
+    if (spent) this.confirm(opId);
+    else this.release(opId);
   }
 
   view(grantId: string): AgentGrant {
