@@ -64,7 +64,7 @@ Three ledgers stay separate and are linked only by business ids (`tradeId`, `obl
 | Constrained agent budgets | Implemented. Child grants only narrow |
 | Local ERC-4337-shaped account | Forge test on a local entrypoint. Not the canonical bundler, and not called by the HTTP executor |
 | Local two-chain lock/mint | Forge test plus compose deploy. Not a production bridge and not a light client |
-| Python kernel verifier | Passes the shared canonical, policy, SD-JWT, and status vectors. It does not run Groth16 |
+| Python kernel verifier | Implements every policy rule and passes the shared canonical, policy, SD-JWT, and status vectors. It does not run Groth16 |
 | Custody, real payment rails, ERC-5484 certification | 未评测 |
 | Mainnet deployment and standards certification | 未评测, and refused where the code can refuse it |
 

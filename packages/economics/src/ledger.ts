@@ -1,4 +1,4 @@
-import { ProtocolError } from "@rwaix/protocol";
+import { ProtocolError, assertIso } from "@rwaix/protocol";
 
 export interface AssetRecord {
   assetId: string;
@@ -99,8 +99,18 @@ export class NetworkLedger {
   }
 
   openObligation(account: ObligationAccount): void {
-    if (this.obligations.has(account.obligationId)) throw new ProtocolError("STATE_CONFLICT", "obligation exists");
-    this.obligations.set(account.obligationId, account);
+    this.openObligations([account]);
+  }
+
+  /** Opens every obligation or none. */
+  openObligations(accounts: ObligationAccount[]): void {
+    const ids = new Set(this.obligations.keys());
+    for (const account of accounts) {
+      if (ids.has(account.obligationId)) throw new ProtocolError("STATE_CONFLICT", "obligation exists");
+      ids.add(account.obligationId);
+      parseAmount(account.approved);
+    }
+    for (const account of accounts) this.obligations.set(account.obligationId, account);
   }
 
   coverage(obligationId: string): bigint {
@@ -154,7 +164,7 @@ export class NetworkLedger {
 
   markUnknown(paymentAttemptId: string): PaymentAttempt {
     const attempt = this.mustAttempt(paymentAttemptId);
-    if (attempt.outcome === "FAILED_CONFIRMED" || attempt.dischargeState === "DISCHARGED") {
+    if (attempt.outcome === "FAILED_CONFIRMED" || attempt.fundsReceiptState === "ATTRIBUTED") {
       throw new ProtocolError("STATE_CONFLICT", "attempt can no longer become unknown");
     }
     attempt.outcome = "OUTCOME_UNKNOWN";
@@ -165,13 +175,9 @@ export class NetworkLedger {
 
   confirmExecution(paymentAttemptId: string): PaymentAttempt {
     const attempt = this.mustAttempt(paymentAttemptId);
-    if (attempt.outcome === "OUTCOME_UNKNOWN") {
-      attempt.outcome = "CONFIRMED_EXECUTION";
-      attempt.instructionState = "SUBMITTED";
-      attempt.fundsReceiptState = "PENDING";
-      return attempt;
-    }
     if (attempt.outcome === "FAILED_CONFIRMED") throw new ProtocolError("STATE_CONFLICT", "failed attempt");
+    // A repeated confirmation must not take attributed or discharged funds back to pending.
+    if (attempt.outcome === "CONFIRMED_EXECUTION") return attempt;
     attempt.outcome = "CONFIRMED_EXECUTION";
     attempt.instructionState = "SUBMITTED";
     attempt.fundsReceiptState = "PENDING";
@@ -183,8 +189,8 @@ export class NetworkLedger {
     if (attempt.outcome === "OUTCOME_UNKNOWN") {
       throw new ProtocolError("OUTCOME_UNKNOWN", "unknown outcome is not a confirmed failure and does not release coverage");
     }
-    if (attempt.dischargeState === "DISCHARGED" || attempt.fundsReceiptState === "ATTRIBUTED") {
-      throw new ProtocolError("STATE_CONFLICT", "attributed funds are not deleted");
+    if (attempt.outcome === "CONFIRMED_EXECUTION") {
+      throw new ProtocolError("STATE_CONFLICT", "a confirmed execution is not a failure and does not release coverage");
     }
     attempt.outcome = "FAILED_CONFIRMED";
     attempt.instructionState = "FAILED_CONFIRMED";
@@ -217,6 +223,9 @@ export class NetworkLedger {
       throw new ProtocolError("FEE_RIGHT_MISMATCH", "quote obligation kind does not match the registered obligation");
     }
     if (account.assetId !== quote.assetId) throw new ProtocolError("ASSET_MISMATCH", "quote asset does not match the obligation");
+    assertIso(quote.expiry);
+    parseAmount(quote.maxDebit);
+    parseAmount(quote.settledAmount);
     if (now > quote.expiry) throw new ProtocolError("QUOTE_EXPIRED", "quote expired before acceptance");
     if (quote.settledAmount > quote.maxDebit) throw new ProtocolError("PRICE_DEVIATION", "settled amount exceeds max debit");
     if (this.quotes.has(quote.quoteId)) throw new ProtocolError("STATE_CONFLICT", "quote exists");
@@ -229,7 +238,7 @@ export class NetworkLedger {
     const quote = this.mustQuote(quoteId);
     if (!quote.accepted) throw new ProtocolError("STATE_CONFLICT", "quote is not accepted");
     if (now > quote.expiry) throw new ProtocolError("QUOTE_EXPIRED", "quote expired");
-    if (executionDebit > quote.maxDebit) {
+    if (parseAmount(executionDebit) > quote.maxDebit) {
       throw new ProtocolError("PRICE_DEVIATION", "execution debit exceeds the accepted max debit; historical consumption is unchanged");
     }
     const attempt = this.reserve({
@@ -250,6 +259,7 @@ export class NetworkLedger {
 
   lockBond(record: BondRecord): BondRecord {
     if (this.bonds.has(record.bondId)) throw new ProtocolError("STATE_CONFLICT", "bond exists");
+    parseAmount(record.lockedAmount);
     const stored = { ...record, state: "LOCKED" as const };
     this.bonds.set(record.bondId, stored);
     return stored;

@@ -27,6 +27,8 @@ Modules that the conformance manifest marks `未评测` stay `未评测` until t
 
 Keep schema bytes frozen unless the change is an intentional schema edit. After a schema edit, run `pnpm freeze` and commit the new digest. A semantic change needs a new schema id.
 
+The policy engine exists twice, in `packages/policy-engine` and in `verifiers/python`. Change both together, add a case to `scripts/policy-cases.ts` with the outcome you intend, then run `pnpm vectors`, `pnpm test`, and `pnpm test:python`.
+
 Do not add a path that asks for or stores a raw private key. The local Anvil key is the public Foundry development key and is not a mainnet signer. Do not enable token issuance. Issuance stays disabled until legal and compliance sign-off.
 
 ## License

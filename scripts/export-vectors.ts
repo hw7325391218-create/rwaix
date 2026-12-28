@@ -7,6 +7,7 @@ import { disclosureDigest, disclosureFor, issueSelectiveDisclosure } from "@rwai
 import { evaluatePolicy } from "@rwaix/policy-engine";
 import { canonicalStringify, digestPrefixed, keyFromSeed } from "@rwaix/protocol";
 import { emptyBitstring, setBit } from "@rwaix/status-list";
+import { base, policyCases } from "./policy-cases.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const issuer = keyFromSeed("vector-issuer");
@@ -116,7 +117,15 @@ const out = {
   sdJwt: { disclosure, digest: disclosureDigest(disclosure), issuerJws: issued.issuerJws, publicKeyHex: Buffer.from(issuer.publicKey).toString("hex") },
   status: { gzipHex: compressedBits.toString("hex"), index: 94567, bit: 1 },
 };
-const file = join(root, "verifiers/vectors/kernel.json");
-mkdirSync(dirname(file), { recursive: true });
-writeFileSync(file, `${JSON.stringify(out, null, 2)}\n`);
-console.log(`wrote ${file}`);
+const directory = join(root, "verifiers/vectors");
+mkdirSync(directory, { recursive: true });
+// One policy case per line keeps the diff of a changed rule short.
+const cases = policyCases().map((item) => JSON.stringify(item)).join(",\n");
+const files = {
+  "kernel.json": JSON.stringify(out, null, 2),
+  "policy-rules.json": `{"base":${JSON.stringify(base)},\n"cases":[\n${cases}\n]}`,
+};
+for (const [name, text] of Object.entries(files)) {
+  writeFileSync(join(directory, name), `${text}\n`);
+  console.log(`wrote ${join(directory, name)}`);
+}

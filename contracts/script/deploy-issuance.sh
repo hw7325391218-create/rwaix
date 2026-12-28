@@ -14,11 +14,13 @@ refuse_secrets() {
     echo "refusing a private key or mnemonic in the environment" >&2
     exit 2
   fi
-  local arg
+  local arg flag
   for arg in "$@"; do
-    case "$arg" in
+    # Look at the flag alone, so that --private-key=0x... is refused and its value is not printed.
+    flag="${arg%%=*}"
+    case "$flag" in
       --private-key|--private-keys|--mnemonic|--mnemonics|--keystore|--password|--password-file|--interactive|--interactives|-i|--unlocked)
-        echo "refusing ${arg}: this script does not accept raw keys or forge's private-key prompt" >&2
+        echo "refusing ${flag}: this script does not accept raw keys or forge's private-key prompt" >&2
         exit 2
         ;;
     esac
@@ -42,7 +44,7 @@ for arg in "$@"; do
     --browser) MODE="browser" ;;
     --estimate-only) ESTIMATE_ONLY=1 ;;
     -h|--help) usage; exit 0 ;;
-    *) echo "unknown argument: $arg" >&2; usage; exit 2 ;;
+    *) echo "unknown argument (not repeated here, because it could be a secret)" >&2; usage; exit 2 ;;
   esac
 done
 

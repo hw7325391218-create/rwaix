@@ -161,3 +161,32 @@ test("domain scope ignores non-string evidence and rejects conflicting strings",
   assert.ok(conflict.ok);
   assert.deepEqual(conflict.decision.reasonCodes, ["DOMAIN_POLICY_SCOPE_MISMATCH"]);
 });
+
+test("a subject passes the status rule only when every current entry allows it", () => {
+  const request = input();
+  request.policy.rules = [{ id: "status", predicate: "statusNotIn", params: { forbidden: ["REVOKED", "SUSPENDED", "EXPIRED"] } }];
+  const reasons = (...entries: Array<{ status: string; validUntil?: string }>) => {
+    request.statusSnapshot.entries = [{ subjectRef: "other", status: "REVOKED" }, ...entries.map((entry) => ({ subjectRef: "subject-1", ...entry }))];
+    const result = evaluatePolicy(request);
+    assert.ok(result.ok);
+    return [result.decision.decision, ...result.decision.reasonCodes];
+  };
+  const active = { status: "ACTIVE" };
+  assert.deepEqual(reasons(active, { status: "REVOKED" }), ["DENY", "STATUS_REVOKED"]);
+  assert.deepEqual(reasons({ status: "SUSPENDED" }, active), ["DENY", "STATUS_SUSPENDED"]);
+  assert.deepEqual(reasons(active, active), ["ALLOW", "OK"]);
+  assert.deepEqual(reasons({ ...active, validUntil: "2026-10-11T00:00:00Z" }), ["ALLOW", "OK"]);
+  assert.deepEqual(reasons({ ...active, validUntil: "2026-10-10T23:59:59Z" }), ["INDETERMINATE", "STATUS_UNAVAILABLE"]);
+  assert.deepEqual(reasons({ status: "REVOKED", validUntil: "2026-10-10T23:59:59Z" }), ["DENY", "STATUS_REVOKED"]);
+});
+
+test("times that are not UTC timestamps cannot satisfy a comparison", () => {
+  const deadline = input();
+  deadline.policy.rules = [{ id: "deadline", predicate: "deadlineNotPassed", params: {} }];
+  deadline.context.deadline = "never";
+  for (const request of [deadline, input({ evaluationTime: "2026-02-30T00:00:00Z" })]) {
+    const result = evaluatePolicy(request);
+    assert.ok(!result.ok);
+    assert.equal(result.error, "SCHEMA_INVALID");
+  }
+});

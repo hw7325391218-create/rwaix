@@ -41,8 +41,9 @@ export function verifyJws(jws: string, expectedPayload: unknown): string {
   if (typeof header !== "object" || header === null || Array.isArray(header)) {
     throw new ProtocolError("SIGNATURE_INVALID", "bad JWS header");
   }
-  const { alg, typ, kid } = header as Record<string, unknown>;
-  if (alg !== "ES256" || typ !== "JWS" || typeof kid !== "string") {
+  const { alg, typ, kid, crit } = header as Record<string, unknown>;
+  // RFC 7515 §4.1.11: a critical extension this verifier does not implement makes the JWS invalid.
+  if (alg !== "ES256" || typ !== "JWS" || typeof kid !== "string" || crit !== undefined) {
     throw new ProtocolError("SIGNING_DOMAIN_MISMATCH", "JWS header is not the RWAIX ES256 domain");
   }
   if (encodedPayload !== Buffer.from(canonicalStringify(expectedPayload)).toString("base64url")) {

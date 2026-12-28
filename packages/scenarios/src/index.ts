@@ -11,6 +11,7 @@ export interface ScenarioReport {
   decision: string;
   reasonCodes: string[];
   policyDigest: string;
+  commitment: string;
   graph: EvidenceGraph;
   feeSplit: Array<{ obligationId: string; assetId: string; amount: string; kind: string; state: string }>;
   ledgers: ReturnType<ReferenceService["exportLedgers"]>;
@@ -150,15 +151,18 @@ export function runProfile(id: ProfileId): ScenarioReport {
   const steps: ScenarioReport["steps"] = [];
   const note = (zh: string, en: string, ok: boolean, detail?: string) => steps.push({ zh, en, ok, ...(detail ? { detail } : {}) });
 
-  service.registerObject(call(provider, "registerObject", body("rwaix.request.registerObject.v1", `${id}-reg`, {
-    objectId: `${id}-obj`, objectType: price.objectType, controller: provider.publicRef, subjectRef: `${id}-subject`,
-    lifecyclePolicy: price.lifecycle, metadataDigest: meta,
-  })));
-  service.publishVersion(call(provider, "publishVersion", body("rwaix.request.publishVersion.v1", `${id}-ver`, {
-    objectId: `${id}-obj`, bindingVersion: "1", contentDigest: meta, metadataDigest: meta, subjectBinding: `${id}-subject`,
-  })));
-  service.setStatus(call(admin, "setStatus", body("rwaix.request.setStatus.v1", `${id}-st`, { subjectRef: `${id}-subject`, status: "ACTIVE" })));
-  note("bind 绑定：登记对象并发布版本。调用方不需要持有测试代币。", "bind: register the object and publish version 1. Token holdings are not required.", true);
+  const bound = [
+    service.registerObject(call(provider, "registerObject", body("rwaix.request.registerObject.v1", `${id}-reg`, {
+      objectId: `${id}-obj`, objectType: price.objectType, controller: provider.publicRef, subjectRef: `${id}-subject`,
+      lifecyclePolicy: price.lifecycle, metadataDigest: meta,
+    }))),
+    service.publishVersion(call(provider, "publishVersion", body("rwaix.request.publishVersion.v1", `${id}-ver`, {
+      objectId: `${id}-obj`, bindingVersion: "1", contentDigest: meta, metadataDigest: meta, subjectBinding: `${id}-subject`,
+    }))),
+    service.setStatus(call(admin, "setStatus", body("rwaix.request.setStatus.v1", `${id}-st`, { subjectRef: `${id}-subject`, status: "ACTIVE" }))),
+  ];
+  const refused = bound.flatMap((result) => (result.ok ? [] : [result.error]));
+  note("bind 绑定：登记对象并发布版本。调用方不需要持有测试代币。", "bind: register the object and publish version 1. Token holdings are not required.", refused.length === 0, refused.join());
 
   const envelope = {
     schemaId: "rwaix.trade.envelope.v1",
@@ -186,10 +190,21 @@ export function runProfile(id: ProfileId): ScenarioReport {
     extensions: {},
   };
   const opened = service.trade(call(customer, "trade", body("rwaix.request.trade.v1", `${id}-open`, { op: "OPEN", envelope })));
+  for (const [key, role] of [[customer, "customer"], [provider, "provider"]] as const) {
+    service.trade(call(key, "trade", body("rwaix.request.trade.v1", `${id}-commit-${role}`, {
+      op: "EVENT",
+      event: {
+        schemaId: "rwaix.trade.event.v1", eventId: `${id}-commit-${role}`, tradeId: `${id}-trade`, obligationApplicable: false,
+        eventType: "COMMITTED", actor: key.publicRef, authorityRef: `auth-${role}`, streamId: `${id}-commit-${role}`, sourceId: envelope.termsDigest,
+        prevEventDigest: "genesis", sequence: "1", causalRefs: [], effectiveAt: "2026-10-11T00:00:00Z", evidenceRefs: [], signingDomain: "rwaix.signing.v1",
+      },
+    })));
+  }
+  const commitment = opened.ok ? service.tradeView(`${id}-trade`).commitment : "NONE";
   note(
     "commit 承诺：双方签署同一条款摘要。价款与网络费分成两笔义务。验收后付款是本演示选定的顺序，不代表真实合同不能使用预付款或分期款。",
     "commit: both parties sign one terms digest. Price and network fee are separate obligations. Acceptance-then-payment is the selected demo order, not a limit on a real prepay or installment.",
-    opened.ok,
+    commitment === "COMMITTED",
     opened.ok ? envelope.termsDigest : opened.error,
   );
 
@@ -346,6 +361,7 @@ export function runProfile(id: ProfileId): ScenarioReport {
     decision: allow.ok ? allow.value.decision.decision : "ERROR",
     reasonCodes: allow.ok ? allow.value.decision.reasonCodes : [allow.error],
     policyDigest: allow.ok ? allow.value.receipt.policyDigest : "",
+    commitment,
     graph,
     feeSplit: [
       { obligationId: `${id}-service`, assetId: "USD_TEST", amount: price.service, kind: "SERVICE", state: serviceAttempt?.dischargeState ?? "NONE" },

@@ -11,7 +11,9 @@ The service signs requests with JWS. EIP-712 is a second encoding of the same Ac
 - Object keys are sorted by UTF-16 code unit.
 - No insignificant whitespace.
 - Numbers must be finite safe integers. Amounts are decimal strings.
-- `undefined` is rejected. `null`, booleans, strings, arrays, and objects are encoded.
+- `undefined` and array holes are rejected. `null`, booleans, strings, arrays, and plain objects are encoded.
+- A string with a lone surrogate is rejected, as RFC 8785 requires.
+- Values nested more than 100 levels deep are rejected.
 
 Digests are `sha256:` plus lowercase hex of SHA-256 over the canonical string (`digestPrefixed`).
 
@@ -26,7 +28,7 @@ Digests are `sha256:` plus lowercase hex of SHA-256 over the canonical string (`
 
 Envelope fields: `schemaId`, `protocolVersion`, `domain`, `chainId`, `action`, `audience`, `nonce`, `deadline`, `payloadDigest`. `payloadDigest` is the digest of the request body.
 
-Verification rejects a header that is not this domain (`SIGNING_DOMAIN_MISMATCH`) and a payload that does not match the envelope (`SIGNATURE_INVALID`).
+Verification rejects a header that is not this domain or that lists critical extensions in `crit` (`SIGNING_DOMAIN_MISMATCH`), and a payload that does not match the envelope (`SIGNATURE_INVALID`). The service also rejects a request signed for another chain id (`SIGNING_DOMAIN_MISMATCH`). Its chain id is the `chainId` option of `ReferenceService`.
 
 Idempotency slot is signer, action, and idempotency key, bound to the canonical request digest. The same key with a different digest is `IDEMPOTENCY_CONFLICT`. The check happens before nonce and deadline, so a retry returns the stored success. A failed call does not store an idempotency record; the nonce is still consumed.
 

@@ -137,21 +137,17 @@ export async function verifyDeployment(chain: ChainProbe, config: NetworkConfig)
       checks.push({ label, status: "not-configured" });
       continue;
     }
-    const code = await chain.getCode(address);
-    if (!code || code === "0x" || code === "0x0") {
-      checks.push({ label, address, status: "no-code" });
-      continue;
-    }
     try {
-      const enabled = await chain.call(address, ISSUANCE_ENABLED_SELECTOR);
-      const supply = await chain.call(address, TOTAL_SUPPLY_SELECTOR);
-      const issuanceOn = BigInt(enabled) !== 0n;
-      checks.push({
-        label,
-        address,
-        status: issuanceOn ? "issuance-enabled" : "issuance-disabled",
-        totalSupply: BigInt(supply).toString(),
-      });
+      const code = await chain.getCode(address);
+      if (!code || code === "0x" || code === "0x0") {
+        checks.push({ label, address, status: "no-code" });
+        continue;
+      }
+      const issuanceOn = BigInt(await chain.call(address, ISSUANCE_ENABLED_SELECTOR)) !== 0n;
+      const check: DeploymentCheck = { label, address, status: issuanceOn ? "issuance-enabled" : "issuance-disabled" };
+      // The DCNFT shell has no supply getter.
+      if (label === "rwaix") check.totalSupply = BigInt(await chain.call(address, TOTAL_SUPPLY_SELECTOR)).toString();
+      checks.push(check);
     } catch {
       checks.push({ label, address, status: "call-failed" });
     }

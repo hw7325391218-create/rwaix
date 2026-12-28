@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ManualClock, ProtocolError, keyFromSeed } from "@rwaix/protocol";
-import { AccountRecovery, didDocument, didKey, didKeyEd25519, didKeyFromSigner, didWeb, issueCredential, localResolver, publicKeyFromDidKey, verifyCredential } from "../src/index.js";
+import { ManualClock, ProtocolError, keyFromSeed, signJws } from "@rwaix/protocol";
+import { AccountRecovery, base58btc, didDocument, didKey, didKeyEd25519, didKeyFromSigner, didWeb, issueCredential, localResolver, publicKeyFromDidKey, verifyCredential } from "../src/index.js";
+import { base58btcDecode } from "../src/did.js";
 
 test("did:key round-trips and did:web document publishes the same key", () => {
   const key = keyFromSeed("did-subject");
@@ -89,4 +90,67 @@ test("removing the last guardian cannot authorize a pending recovery", () => {
   recovery.removeGuardian("acct", "g1", "owner");
   assert.throws(() => recovery.execute("pending"), (error: unknown) => error instanceof ProtocolError && error.code === "UNAUTHORIZED");
   assert.equal(recovery.view("acct").controller, "owner");
+});
+
+test("a second recovery request does not outlive the controller it was raised against", () => {
+  const clock = new ManualClock("2026-10-11T00:00:00Z");
+  const recovery = new AccountRecovery(clock);
+  const policy = { accountId: "acct", controller: "old", guardians: ["g1", "g2"], threshold: 2, delaySeconds: 60 };
+  const conflict = { name: "ProtocolError", code: "STATE_CONFLICT" };
+  recovery.register(policy);
+  assert.throws(() => recovery.register({ ...policy, controller: "intruder", threshold: 1 }), conflict);
+  for (const [requestId, controller] of [["first", "new"], ["second", "attacker"]] as const) {
+    recovery.propose(requestId, "acct", controller, "g1");
+    recovery.approve(requestId, "g2");
+  }
+  clock.set("2026-10-11T00:01:00Z");
+  assert.equal(recovery.execute("first").controllerVersion, 2);
+  assert.throws(() => recovery.execute("second"), conflict);
+  assert.throws(() => recovery.approve("second", "g2"), conflict);
+  assert.throws(() => recovery.freeze("second", "g2"), conflict);
+  assert.deepEqual([recovery.view("acct").controller, recovery.view("acct").controllerVersion], ["new", 2]);
+});
+
+test("callers cannot change recovery state through returned objects", () => {
+  const recovery = new AccountRecovery(new ManualClock("2026-10-11T00:00:00Z"));
+  const registered = recovery.register({ accountId: "acct", controller: "owner", guardians: ["g1", "g2"], threshold: 2, delaySeconds: 0 });
+  registered.threshold = 1;
+  recovery.view("acct").guardians.push("intruder");
+  recovery.propose("request", "acct", "new", "g1").approvals.push("g2");
+  assert.throws(() => recovery.execute("request"), { name: "ProtocolError", code: "UNAUTHORIZED" });
+  assert.deepEqual(recovery.view("acct").guardians, ["g1", "g2"]);
+});
+
+test("credential verification reports malformed input and checks keys and validity", () => {
+  const key = keyFromSeed("vc-issuer");
+  const did = didKeyFromSigner(key);
+  const credential = {
+    schemaId: "rwaix.vc.v1" as const, "@context": ["https://www.w3.org/ns/credentials/v2"], type: ["VerifiableCredential"], issuer: did,
+    validFrom: "2026-10-01T00:00:00Z", validUntil: "2026-12-01T00:00:00Z", credentialSubject: { id: "did:key:zsubject", claims: {} },
+  };
+  const jws = issueCredential(key, did, credential);
+  const text = (value: string) => Buffer.from(value).toString("base64url");
+  for (const [token, code] of [
+    [`e30.${text("not json")}.x`, "SIGNATURE_INVALID"], [`e30.${text("null")}.x`, "SCHEMA_INVALID"],
+    [signJws(key, { ...credential, type: "VerifiableCredential" }), "SCHEMA_INVALID"], [signJws(key, { ...credential, issuer: "constructor" }), "NOT_FOUND"],
+  ] as const) {
+    assert.throws(() => verifyCredential(token, localResolver()), { name: "ProtocolError", code });
+  }
+  assert.equal(verifyCredential(jws, localResolver(), "2026-12-01T00:00:00Z").signer, key.publicRef);
+  assert.throws(() => verifyCredential(jws, localResolver(), "2026-12-01T00:00:01Z"), { name: "ProtocolError", code: "EXPIRED" });
+
+  // Only keys listed for assertions count, wherever they are in the document.
+  const issuer = "did:web:issuer.example";
+  const listed = didDocument(issuer, key.publicKey);
+  const other = { ...didDocument(issuer, keyFromSeed("other").publicKey).verificationMethod[0], id: `${issuer}#key-0` };
+  const signed = issueCredential(key, issuer, { ...credential, issuer });
+  const document = { ...listed, verificationMethod: [other, ...listed.verificationMethod] };
+  assert.equal(verifyCredential(signed, localResolver({ [issuer]: document })).signer, key.publicRef);
+  assert.throws(() => verifyCredential(signed, localResolver({ [issuer]: { ...document, assertionMethod: [other.id] } })), { name: "ProtocolError", code: "SIGNATURE_INVALID" });
+});
+
+test("base58 keeps leading zero bytes and did:key refuses oversized input", () => {
+  for (const bytes of [[], [0], [0, 0], [0, 0, 1], [255, 0]]) assert.deepEqual([...base58btcDecode(base58btc(new Uint8Array(bytes)))], bytes);
+  assert.equal(base58btc(new Uint8Array(2)), "11");
+  assert.throws(() => publicKeyFromDidKey(`did:key:z${"2".repeat(1_000_000)}`), { name: "ProtocolError", code: "SCHEMA_INVALID" });
 });

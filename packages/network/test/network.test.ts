@@ -67,6 +67,37 @@ test("deployment verifier accepts a matching chain with issuance disabled", asyn
   assert.equal(mismatch.reason, "chain-id-mismatch");
 });
 
+test("deployment verifier probes each shell with the getters it has", async () => {
+  const token = admin;
+  const dcnft = "0x2222222222222222222222222222222222222222";
+  const config = resolveNetwork({ RWAIX_TOKEN_ADDRESS: token, RWAIX_DCNFT_ADDRESS: dcnft });
+  const getters = new Map([[`${token} 0xa8590135`, "0x0"], [`${token} 0x18160ddd`, "0x0"], [`${dcnft} 0xa8590135`, "0x0"]]);
+  const chain = {
+    chainId: async () => 31337,
+    getCode: async (_address: string) => "0x6001",
+    call: async (to: string, data: string) => {
+      const word = getters.get(`${to} ${data}`);
+      if (word === undefined) throw new Error("execution reverted");
+      return word;
+    },
+  };
+  assert.deepEqual(await verifyDeployment(chain, config), {
+    ok: true,
+    remoteChainId: 31337,
+    checks: [
+      { label: "rwaix", address: token, status: "issuance-disabled", totalSupply: "0" },
+      { label: "dcnft", address: dcnft, status: "issuance-disabled" },
+    ],
+  });
+
+  getters.set(`${dcnft} 0xa8590135`, "0x1");
+  const enabled = await verifyDeployment(chain, config);
+  assert.deepEqual([enabled.ok, enabled.checks[1]?.status], [false, "issuance-enabled"]);
+
+  const unreachable = await verifyDeployment({ ...chain, getCode: async () => { throw new Error("RPC failed: eth_getCode"); } }, config);
+  assert.deepEqual([unreachable.ok, unreachable.checks.map((check) => check.status)], [false, ["call-failed", "call-failed"]]);
+});
+
 test("issuance deploy script refuses private keys and forge's interactive key prompt", () => {
   const script = "contracts/script/deploy-issuance.sh";
   const source = readFileSync("contracts/script/DeployIssuance.s.sol", "utf8");
@@ -84,4 +115,10 @@ test("issuance deploy script refuses private keys and forge's interactive key pr
   const interactive = spawnSync("bash", [script, "--interactive"], { encoding: "utf8", env: clean });
   assert.notEqual(interactive.status, 0);
   assert.match(`${interactive.stderr}`, /private-key prompt/);
+  for (const [argument, message] of [["--private-key=0xsecret", /refusing --private-key:/], ["0xsecret", /unknown argument/]] as const) {
+    const { status, stdout, stderr } = spawnSync("bash", [script, "--ledger", argument], { encoding: "utf8", env: clean });
+    assert.equal(status, 2);
+    assert.match(stderr, message);
+    assert.doesNotMatch(stdout + stderr, /0xsecret/, "the script printed a key it was given");
+  }
 });

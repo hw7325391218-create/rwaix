@@ -20,6 +20,17 @@ export async function migrate(sql: Sql): Promise<void> {
   for (const statement of statements) await sql.exec(statement);
 }
 
+/** Runs the migration, and closes the database again if that fails. */
+async function migrated(sql: Sql): Promise<Sql> {
+  try {
+    await migrate(sql);
+    return sql;
+  } catch (error) {
+    await sql.close().catch(() => undefined);
+    throw error;
+  }
+}
+
 export function wrapPglite(db: PGlite): Sql {
   return {
     async exec(text: string) {
@@ -36,15 +47,14 @@ export function wrapPglite(db: PGlite): Sql {
 }
 
 export async function openPglite(dataDir?: string): Promise<Sql> {
-  const db = dataDir ? new PGlite(dataDir) : new PGlite();
-  const sql = wrapPglite(db);
-  await migrate(sql);
-  return sql;
+  return migrated(wrapPglite(dataDir ? new PGlite(dataDir) : new PGlite()));
 }
 
 export async function openPostgres(connectionString: string): Promise<Sql> {
-  const pool = new pg.Pool({ connectionString });
-  const sql: Sql = {
+  const pool = new pg.Pool({ connectionString, connectionTimeoutMillis: 10_000 });
+  // The pool replaces a lost idle connection. Without a listener, losing one ends the process.
+  pool.on("error", () => console.error("Database connection lost"));
+  return migrated({
     async exec(text: string) {
       await pool.query(text);
     },
@@ -55,9 +65,7 @@ export async function openPostgres(connectionString: string): Promise<Sql> {
     async close() {
       await pool.end();
     },
-  };
-  await migrate(sql);
-  return sql;
+  });
 }
 
 export async function openDatabase(options?: { databaseUrl?: string; dataDir?: string }): Promise<Sql> {

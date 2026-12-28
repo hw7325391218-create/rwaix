@@ -1,9 +1,22 @@
-const state = { lang: "zh", network: "local", account: "", init: null, gas: null, confirmed: false };
+import { assertWallet, readWallet, requestDeployments, sameAccount } from "./wallet-guard.js";
+
+// `epoch` changes whenever the network, account or chain does, so that slow requests can tell they are stale.
+const state = { lang: "zh", network: "local", account: "", chainId: 0, session: null, init: null, gas: null, confirmed: false, epoch: 0 };
 
 const NETWORKS = {
   local: { chainId: 31337, hex: "0x7a69" },
   sepolia: { chainId: 11155111, hex: "0xaa36a7" },
   mainnet: { chainId: 1, hex: "0x1" },
+};
+
+const CONTRACTS = ["RwaixToken", "RwaixDcnft"];
+// Transaction hashes the wallet already returned. After a partial failure only the missing deployment is requested again.
+const requested = new Map();
+
+const CHANGED = {
+  account: { zh: "钱包账户已变化。请重新连接，再重新估算。", en: "The wallet account changed. Connect again, then estimate again." },
+  chain: { zh: "钱包不在所选网络上。请点击连接来切换网络，再重新估算。", en: "The wallet is not on the selected network. Press connect to switch, then estimate again." },
+  session: { zh: "网络或钱包已变化。请重新估算。", en: "The network or the wallet changed. Estimate again." },
 };
 
 function text(node) {
@@ -85,11 +98,51 @@ function setResult(message) {
   document.querySelector("#result").textContent = message;
 }
 
-async function initCode(name) {
-  const response = await fetch(`/api/deploy/initcode?contract=${name}&admin=${state.account}`);
+function describe(error) {
+  return CHANGED[error?.reason]?.[state.lang] ?? error?.message ?? String(error);
+}
+
+/** Drop everything prepared for the previous network, account or chain. */
+function invalidate() {
+  state.epoch += 1;
+  state.session = null;
+  state.init = null;
+  state.gas = null;
+  state.confirmed = false;
+  document.querySelector("#send").disabled = true;
+  document.querySelector("#gas").textContent = "";
+  paintFlow();
+}
+
+function setWallet({ account, chainId }) {
+  if (sameAccount(account, state.account) && chainId === state.chainId) return;
+  const reason = sameAccount(account, state.account) ? "chain" : "account";
+  const prepared = Boolean(state.init);
+  state.account = account;
+  state.chainId = chainId;
+  document.querySelector("#account").textContent = account ? `${account} · wallet chain ${chainId}` : "";
+  invalidate();
+  if (prepared) setResult(CHANGED[reason][state.lang]);
+}
+
+let watched;
+function watch(wallet) {
+  if (watched === wallet || typeof wallet.on !== "function") return;
+  watched = wallet;
+  wallet.on("accountsChanged", (accounts) => setWallet({ account: accounts?.[0] ?? "", chainId: state.chainId }));
+  wallet.on("chainChanged", (chainId) => setWallet({ account: state.account, chainId: Number(chainId) }));
+  wallet.on("disconnect", () => setWallet({ account: "", chainId: 0 }));
+}
+
+async function initCode(name, admin) {
+  const response = await fetch(`/api/deploy/initcode?contract=${name}&admin=${admin}`);
   const body = await response.json();
   if (!response.ok) throw new Error(body.message || body.error || "bytecode");
   return body.initCode;
+}
+
+function requestKey(session, name) {
+  return `${session.chainId}:${session.account.toLowerCase()}:${name}`;
 }
 
 function wei(gas, price) {
@@ -99,12 +152,9 @@ function wei(gas, price) {
 document.querySelectorAll("#switch button").forEach((button) => {
   button.addEventListener("click", () => {
     state.network = button.dataset.net;
-    state.gas = null;
-    state.confirmed = false;
-    document.querySelector("#send").disabled = true;
+    invalidate();
     document.querySelectorAll("#switch button").forEach((item) => item.setAttribute("aria-pressed", item === button ? "true" : "false"));
     paintBanner();
-    paintFlow();
     setResult("");
   });
 });
@@ -117,22 +167,23 @@ document.querySelector("#connect").addEventListener("click", async () => {
       : "No injected wallet. Use MetaMask, Rabby, or a WalletConnect session that injects window.ethereum. This page does not accept a private key.");
     return;
   }
-  const accounts = await wallet.request({ method: "eth_requestAccounts" });
-  state.account = accounts[0];
-  const chainId = Number(await wallet.request({ method: "eth_chainId" }));
-  document.querySelector("#account").textContent = `${state.account} · wallet chain ${chainId}`;
-  paintFlow();
-  if (chainId !== NETWORKS[state.network].chainId) {
-    try {
-      await wallet.request({ method: "wallet_switchEthereumChain", params: [{ chainId: NETWORKS[state.network].hex }] });
-    } catch (error) {
-      setResult(error instanceof Error ? error.message : String(error));
-    }
+  try {
+    watch(wallet);
+    await wallet.request({ method: "eth_requestAccounts" });
+    setWallet(await readWallet(wallet));
+    const target = NETWORKS[state.network];
+    if (state.chainId === target.chainId) return;
+    await wallet.request({ method: "wallet_switchEthereumChain", params: [{ chainId: target.hex }] });
+    setWallet(await readWallet(wallet));
+  } catch (error) {
+    setResult(describe(error));
   }
 });
 
 document.querySelector("#estimate").addEventListener("click", async () => {
   const wallet = provider();
+  invalidate();
+  const { epoch } = state;
   if (state.network === "mainnet") {
     const phrase = document.querySelector("#phrase").value.trim();
     const response = await fetch("/api/network/confirm", {
@@ -141,6 +192,7 @@ document.querySelector("#estimate").addEventListener("click", async () => {
       body: JSON.stringify({ confirmation: phrase }),
     });
     const body = await response.json();
+    if (epoch !== state.epoch) return;
     state.confirmed = response.ok && body.ok === true && body.signsOnBehalf === false;
     if (!state.confirmed) {
       setResult(body.message || "MAINNET confirmation refused");
@@ -153,18 +205,32 @@ document.querySelector("#estimate").addEventListener("click", async () => {
     setResult(state.lang === "zh" ? "先连接钱包。未连接时不会签名。" : "Connect a wallet first. Nothing is signed before that.");
     return;
   }
+  const session = { account: state.account, chainId: NETWORKS[state.network].chainId };
+  const missing = CONTRACTS.filter((name) => !requested.has(requestKey(session, name)));
+  if (missing.length === 0) {
+    setResult(state.lang === "zh" ? "两个合约都已经从此账户请求部署。要重新开始，请刷新页面。" : "Both deployments were already requested from this account. Reload the page to start over.");
+    return;
+  }
   try {
-    const token = await initCode("RwaixToken");
-    const dcnft = await initCode("RwaixDcnft");
+    await assertWallet(wallet, session);
+    const init = [];
+    for (const name of missing) init.push({ name, data: await initCode(name, session.account) });
     const price = await wallet.request({ method: "eth_gasPrice" });
-    const tokenGas = await wallet.request({ method: "eth_estimateGas", params: [{ from: state.account, data: token }] });
-    const dcnftGas = await wallet.request({ method: "eth_estimateGas", params: [{ from: state.account, data: dcnft }] });
-    const cost = wei(tokenGas, price) + wei(dcnftGas, price);
-    state.init = { token, dcnft };
-    state.gas = { tokenGas, dcnftGas, price, cost };
+    const lines = [];
+    let cost = 0n;
+    for (const { name, data } of init) {
+      const gas = await wallet.request({ method: "eth_estimateGas", params: [{ from: session.account, data }] });
+      lines.push(`${name} gas ${BigInt(gas)}`);
+      cost += wei(gas, price);
+    }
+    // The wallet may have moved while the estimate was running.
+    await assertWallet(wallet, session);
+    if (epoch !== state.epoch) return;
+    state.session = session;
+    state.init = init;
+    state.gas = { price, cost };
     document.querySelector("#gas").textContent = [
-      `RwaixToken gas ${BigInt(tokenGas)}`,
-      `RwaixDcnft gas ${BigInt(dcnftGas)}`,
+      ...lines,
       `gas price wei ${BigInt(price)}`,
       `estimated cost wei ${cost}`,
       "no mint, no premine, no sale",
@@ -172,7 +238,7 @@ document.querySelector("#estimate").addEventListener("click", async () => {
     document.querySelector("#send").disabled = false;
     paintFlow();
   } catch (error) {
-    setResult(error instanceof Error ? error.message : String(error));
+    if (epoch === state.epoch) setResult(describe(error));
   }
 });
 
@@ -186,12 +252,25 @@ document.querySelector("#send").addEventListener("click", async () => {
     setResult("MAINNET");
     return;
   }
-  const hashes = [];
-  for (const data of [state.init.token, state.init.dcnft]) {
-    const hash = await wallet.request({ method: "eth_sendTransaction", params: [{ from: state.account, data }] });
-    hashes.push(hash);
+  const { epoch, session, init } = state;
+  const hashes = () => CONTRACTS.map((name) => [name, requested.get(requestKey(session, name))])
+    .filter(([, hash]) => hash).map(([name, hash]) => `${name} ${hash}`);
+  // One estimate covers one round of requests. A second click must not deploy the contracts twice.
+  document.querySelector("#send").disabled = true;
+  let failure = [];
+  try {
+    await requestDeployments(wallet, session, init, {
+      isCurrent: () => epoch === state.epoch,
+      onHash(name, hash) {
+        requested.set(requestKey(session, name), hash);
+        setResult(hashes().join("\n"));
+      },
+    });
+  } catch (error) {
+    failure = [describe(error)];
   }
-  setResult(hashes.join("\n"));
+  if (epoch === state.epoch) invalidate();
+  setResult([...hashes(), ...failure].join("\n"));
 });
 
 const server = await fetch("/api/network").then((response) => response.json());

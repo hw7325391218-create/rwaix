@@ -1,4 +1,4 @@
-import { ProtocolError, signJws, verifyJws, type P256Key } from "@rwaix/protocol";
+import { ProtocolError, assertIso, signJws, verifyJws, type P256Key } from "@rwaix/protocol";
 import { didDocument, publicKeyFromDidKey, type DidDocument } from "./did.js";
 
 export interface CredentialStatus {
@@ -26,7 +26,7 @@ export interface DidResolver {
 export function localResolver(extra: Record<string, DidDocument> = {}): DidResolver {
   return {
     resolve(did: string) {
-      if (extra[did]) return extra[did];
+      if (Object.hasOwn(extra, did)) return extra[did];
       if (did.startsWith("did:key:")) return didDocument(did, publicKeyFromDidKey(did));
       return undefined;
     },
@@ -38,20 +38,29 @@ export function issueCredential(key: P256Key, issuerDid: string, credential: Ver
   return signJws(key, credential);
 }
 
-export function verifyCredential(jws: string, resolver: DidResolver): { signer: string; credential: VerifiableCredential } {
+/** Checks the signature and the issuer's key. Pass `atTime` to also require that the credential is valid at that time. */
+export function verifyCredential(jws: string, resolver: DidResolver, atTime?: string): { signer: string; credential: VerifiableCredential } {
   const encoded = jws.split(".")[1];
   if (!encoded) throw new ProtocolError("SIGNATURE_INVALID", "vc payload");
-  const credential = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as VerifiableCredential;
-  if (credential.schemaId !== "rwaix.vc.v1" || !credential.type.includes("VerifiableCredential")) {
+  let credential: VerifiableCredential;
+  try {
+    credential = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as VerifiableCredential;
+  } catch {
+    throw new ProtocolError("SIGNATURE_INVALID", "vc payload");
+  }
+  if (credential?.schemaId !== "rwaix.vc.v1" || !Array.isArray(credential.type) || !credential.type.includes("VerifiableCredential")) {
     throw new ProtocolError("SCHEMA_INVALID", "vc type");
   }
   const signer = verifyJws(jws, credential);
   const document = resolver.resolve(credential.issuer);
   if (!document) throw new ProtocolError("NOT_FOUND", "issuer did");
-  const method = document.verificationMethod[0];
-  if (!method) throw new ProtocolError("NOT_FOUND", "verification method");
-  const keyBytes = publicKeyFromDidKey(`did:key:${method.publicKeyMultibase}`);
-  const expected = `p256:${Buffer.from(keyBytes).toString("hex")}`;
-  if (expected !== signer) throw new ProtocolError("SIGNATURE_INVALID", "vc signer does not match the DID document");
+  const methods = document.verificationMethod.filter((method) => document.assertionMethod.includes(method.id));
+  if (methods.length === 0) throw new ProtocolError("NOT_FOUND", "verification method");
+  const keys = methods.map((method) => `p256:${Buffer.from(publicKeyFromDidKey(`did:key:${method.publicKeyMultibase}`)).toString("hex")}`);
+  if (!keys.includes(signer)) throw new ProtocolError("SIGNATURE_INVALID", "vc signer does not match the DID document");
+  if (atTime !== undefined) {
+    for (const time of [atTime, credential.validFrom, credential.validUntil]) assertIso(time);
+    if (atTime < credential.validFrom || atTime > credential.validUntil) throw new ProtocolError("EXPIRED", "vc is outside its validity period");
+  }
   return { signer, credential };
 }

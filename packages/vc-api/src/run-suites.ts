@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startVcApi } from "./http.js";
@@ -92,6 +92,10 @@ function run(command: string, args: string[], cwd: string): Promise<{ code: numb
 async function ensureSuite(suite: (typeof suites)[number]): Promise<string> {
   const dir = join(work, suite.id);
   await mkdir(work, { recursive: true });
+  // The default directory has a fixed name in /tmp, where another user could have placed code for this one to run.
+  if (!process.env.VC_SUITE_DIR && process.getuid && (await lstat(work)).uid !== process.getuid()) {
+    throw new Error(`${work} belongs to another user. Set VC_SUITE_DIR to a directory of your own.`);
+  }
   const head = await run("git", ["-C", dir, "rev-parse", "HEAD"], work).catch(() => ({ code: 1, output: "" }));
   if (head.code !== 0 || !head.output.includes(suite.commit)) {
     await rm(dir, { recursive: true, force: true });
@@ -101,6 +105,12 @@ async function ensureSuite(suite: (typeof suites)[number]): Promise<string> {
     if (fetched.code !== 0) throw new Error(`failed to fetch ${suite.repo}`);
     const checked = await run("git", ["-C", dir, "checkout", "--detach", "FETCH_HEAD"], work);
     if (checked.code !== 0) throw new Error(`failed to checkout ${suite.id}`);
+  }
+  // HEAD alone says nothing about edited or added test files. npm install rewrites package-lock.json.
+  const status = await run("git", ["-C", dir, "status", "--porcelain"], work);
+  const changed = status.output.split("\n").filter((line) => line && line !== " M package-lock.json");
+  if (status.code !== 0 || changed.length > 0) {
+    throw new Error(`${dir} differs from the pinned commit. Delete it to fetch a clean copy:\n${changed.join("\n")}`);
   }
   if (process.env.VC_SUITE_SKIP_INSTALL !== "1") {
     const installed = await run("npm", ["install", "--no-audit", "--no-fund"], dir);

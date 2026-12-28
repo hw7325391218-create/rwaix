@@ -39,11 +39,13 @@ contract Lockbox is Roles, ReentrancyGuard {
     }
 }
 
-/// @notice Local mint side. A message id can be relayed once. Supply is the sum of accepted messages.
+/// @notice Local mint side. A lock can be relayed once. Supply is the sum of accepted messages.
 contract RemoteMint is Roles, ReentrancyGuard {
     RwaixTestToken public immutable token;
     uint256 public minted;
     mapping(bytes32 => bool) public seen;
+    /// @dev Keyed by source chain and lock id alone. Another recipient or amount must not mint the same lock again.
+    mapping(bytes32 => bool) public lockUsed;
 
     error Replay();
     error Zero();
@@ -64,9 +66,10 @@ contract RemoteMint is Roles, ReentrancyGuard {
         onlyNonMainnet
     {
         if (amount == 0 || recipient == address(0)) revert Zero();
-        bytes32 id = keccak256(abi.encode(sourceChainId, lockId, recipient, amount));
-        if (seen[id]) revert Replay();
-        seen[id] = true;
+        bytes32 source = keccak256(abi.encode(sourceChainId, lockId));
+        if (lockUsed[source]) revert Replay();
+        lockUsed[source] = true;
+        seen[keccak256(abi.encode(sourceChainId, lockId, recipient, amount))] = true;
         minted += amount;
         token.mint(recipient, amount);
     }

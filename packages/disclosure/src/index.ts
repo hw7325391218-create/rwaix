@@ -62,19 +62,20 @@ export function verifySelectiveDisclosure(presentation: string): { issuer: strin
   if (!issuerJws) throw new ProtocolError("SCHEMA_INVALID", "missing issuer jwt");
   const encodedPayload = issuerJws.split(".")[1];
   if (!encodedPayload) throw new ProtocolError("SIGNATURE_INVALID", "SD-JWT issuer payload");
-  let payload: SdIssuerPayload;
+  let payload: SdIssuerPayload | null;
   try {
-    payload = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8")) as SdIssuerPayload;
+    payload = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8")) as SdIssuerPayload | null;
   } catch {
     throw new ProtocolError("SIGNATURE_INVALID", "SD-JWT issuer payload");
   }
-  if (payload._sd_alg !== "sha-256" || payload.schemaId !== "rwaix.sd-jwt.v1" || !Array.isArray(payload._sd)) {
+  if (payload?._sd_alg !== "sha-256" || payload.schemaId !== "rwaix.sd-jwt.v1" || !Array.isArray(payload._sd)) {
     throw new ProtocolError("SCHEMA_INVALID", "SD-JWT payload");
   }
   const issuer = verifyJws(issuerJws, payload);
   if (issuer !== payload.iss) throw new ProtocolError("SIGNATURE_INVALID", "SD-JWT issuer");
   const allowed = new Set(payload._sd);
-  const claims: Record<string, string> = {};
+  if (allowed.size !== payload._sd.length) throw new ProtocolError("SCHEMA_INVALID", "duplicate disclosure digest");
+  const claims = new Map<string, string>();
   for (const disclosure of parts.slice(1, -1)) {
     if (!disclosure) throw new ProtocolError("SCHEMA_INVALID", "empty disclosure");
     const digest = disclosureDigest(disclosure);
@@ -89,9 +90,11 @@ export function verifySelectiveDisclosure(presentation: string): { issuer: strin
       throw new ProtocolError("SCHEMA_INVALID", "disclosure array");
     }
     const [, name, value] = decoded as [string, string, string];
-    if (name in claims) throw new ProtocolError("SCHEMA_INVALID", "duplicate disclosed claim");
-    claims[name] = value;
+    if (claims.has(name)) throw new ProtocolError("SCHEMA_INVALID", "duplicate disclosed claim");
+    // The issuer payload already uses these names, and "..." marks array elements.
+    if (name === "..." || Object.hasOwn(payload, name)) throw new ProtocolError("SCHEMA_INVALID", "reserved claim name");
+    claims.set(name, value);
     allowed.delete(digest);
   }
-  return { issuer, claims };
+  return { issuer, claims: Object.fromEntries(claims) };
 }

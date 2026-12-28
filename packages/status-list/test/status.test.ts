@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
-import { ProtocolError, keyFromSeed } from "@rwaix/protocol";
+import { ProtocolError, keyFromSeed, signJws } from "@rwaix/protocol";
 import { decodeBitstring, emptyBitstring, encodeBitstring, getBit, issueStatusList, setBit, verifyStatusList, writeStatus } from "../src/index.js";
 
 const SPEC_EXAMPLE = "uH4sIAAAAAAAAA-3BMQEAAADCoPVPbQwfoAAAAAAAAAAAAAAAAAAAAIC3AYbSVKsAQAAA";
@@ -67,4 +67,23 @@ test("revocation is irreversible and suspension can clear", () => {
   assert.throws(() => verifyStatusList({ ...{
     credential: issued.credential, proof: issued.proof, index: 7, purpose: "suspension", atTime: "2026-10-11T00:00:00Z", trustedIssuers: [key.publicRef],
   } }), (error: unknown) => error instanceof ProtocolError);
+});
+
+test("a signed status list without a type, subject, list or validity period is refused", () => {
+  const key = keyFromSeed("status-issuer");
+  const { credential } = issueStatusList(key, {
+    id: "https://rwaix.example/status/1", statusPurpose: "revocation", encodedList: encodeBitstring(emptyBitstring()),
+    validFrom: "2026-10-01T00:00:00Z", validUntil: "2026-12-01T00:00:00Z",
+  });
+  const check = (change: Record<string, unknown>) => {
+    const changed = JSON.parse(JSON.stringify({ ...credential, ...change })) as typeof credential;
+    return verifyStatusList({ credential: changed, proof: signJws(key, changed), index: 0, purpose: "revocation", atTime: "2026-10-11T00:00:00Z", trustedIssuers: [key.publicRef] });
+  };
+  assert.equal(check({}).status, "ACTIVE");
+  for (const change of [
+    { validUntil: undefined }, { validFrom: undefined }, { validUntil: "never" }, { type: "BitstringStatusListCredential" },
+    { credentialSubject: undefined }, { credentialSubject: { ...credential.credentialSubject, encodedList: undefined } },
+  ]) {
+    assert.throws(() => check(change), { name: "ProtocolError", code: "SCHEMA_INVALID" });
+  }
 });

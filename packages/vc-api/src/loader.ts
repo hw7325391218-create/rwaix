@@ -28,6 +28,8 @@ export interface JsonLdDocument {
 }
 
 export async function documentLoader(url: string): Promise<JsonLdDocument> {
+  // Decoding a did:key takes quadratic time in its length. Real ones stay below 200 characters.
+  if (url.length > 1_000) throw new Error("document URL is too long");
   if (url.startsWith("did:")) {
     const document = await didKeyDriver.get({ url });
     return { contextUrl: null, documentUrl: url, document };

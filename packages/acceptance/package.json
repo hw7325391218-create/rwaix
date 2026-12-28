@@ -18,6 +18,6 @@
     "@rwaix/scenarios": "workspace:*",
     "@rwaix/sdk": "workspace:*",
     "@rwaix/server": "workspace:*",
-    "puppeteer-core": "25.13.0"
+    "puppeteer-core": "25.19.0"
   }
 }

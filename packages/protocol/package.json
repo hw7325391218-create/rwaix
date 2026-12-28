@@ -8,7 +8,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@noble/curves": "1.9.1",
+    "@noble/curves": "1.9.7",
     "@noble/hashes": "1.8.0",
     "ajv": "8.20.0"
   }

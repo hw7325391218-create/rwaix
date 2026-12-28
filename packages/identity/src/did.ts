@@ -5,7 +5,7 @@ const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 export function base58btc(bytes: Uint8Array): string {
   let zeros = 0;
   while (zeros < bytes.length && bytes[zeros] === 0) zeros += 1;
-  const digits = [0];
+  const digits: number[] = [];
   for (let i = zeros; i < bytes.length; i += 1) {
     let carry = bytes[i] ?? 0;
     for (let j = 0; j < digits.length; j += 1) {
@@ -24,7 +24,7 @@ export function base58btc(bytes: Uint8Array): string {
 }
 
 export function base58btcDecode(text: string): Uint8Array {
-  const bytes = [0];
+  const bytes: number[] = [];
   for (const char of text) {
     const value = ALPHABET.indexOf(char);
     if (value < 0) throw new ProtocolError("SCHEMA_INVALID", "base58 character");
@@ -72,7 +72,8 @@ export function didKeyFromSigner(key: P256Key): string {
 }
 
 export function publicKeyFromDidKey(did: string): Uint8Array {
-  if (!did.startsWith("did:key:z")) throw new ProtocolError("SCHEMA_INVALID", "did:key");
+  // A P-256 did:key has 57 characters. Longer input would only cost time, because decoding is quadratic.
+  if (!did.startsWith("did:key:z") || did.length > 64) throw new ProtocolError("SCHEMA_INVALID", "did:key");
   const decoded = base58btcDecode(did.slice("did:key:z".length));
   if (decoded.length !== 35 || decoded[0] !== 0x80 || decoded[1] !== 0x24) {
     throw new ProtocolError("SCHEMA_INVALID", "did:key multicodec");

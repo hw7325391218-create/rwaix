@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { p256 } from "@noble/curves/p256.js";
+import { sha256 } from "@noble/hashes/sha256";
 import { hexToBytes } from "@noble/hashes/utils";
 import {
   assertIso,
@@ -8,6 +10,7 @@ import {
   digestPrefixed,
   keyFromSeed,
   RWAIX_ACTION_TYPES,
+  SCHEMA_RELEASE,
   schemaDigest,
   signJws,
   signRequest,
@@ -23,6 +26,22 @@ test("canonical JSON sorts keys and rejects unsafe numbers", () => {
   assert.equal(digestPrefixed({ b: 1, a: "x" }), digestPrefixed({ a: "x", b: 1 }));
   assert.throws(() => canonicalStringify({ n: 1.5 }), (error: unknown) => error instanceof ProtocolError && error.code === "SCHEMA_INVALID");
   assert.throws(() => canonicalStringify({ n: -0 }), (error: unknown) => error instanceof ProtocolError);
+});
+
+test("canonical JSON refuses values that other values could be confused with", () => {
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+  let deep: unknown = "x";
+  for (let level = 0; level < 100; level += 1) deep = [deep];
+  assert.equal(canonicalStringify(deep).length, 203);
+  for (const invalid of [
+    "\ud800", "x\udfff", { "\udc00": 1 }, // lone surrogates all become U+FFFD in UTF-8
+    [, 1], new Date(0), new Map([["a", 1]]), new Uint8Array(2),
+    [deep], cyclic,
+  ]) {
+    assert.throws(() => canonicalStringify(invalid), { name: "ProtocolError", code: "SCHEMA_INVALID" });
+  }
+  assert.equal(canonicalStringify({ "\u{1f600}": "\u2028\u007f\u0001\n", a: Object.create(null) }), '{"a":{},"\u{1f600}":"\u2028\u007f\\u0001\\n"}');
 });
 
 test("EIP-712 matches the EIP-712 Mail signature vector", () => {
@@ -101,6 +120,15 @@ test("malformed JWS headers return protocol errors", () => {
   assert.throws(() => verifyJws(`${wrongDomain}.${body}.${signature}`, payload), { name: "ProtocolError", code: "SIGNING_DOMAIN_MISMATCH" });
 });
 
+test("JWS critical header extensions are refused", () => {
+  const key = keyFromSeed("signer");
+  const payload = { n: "1" };
+  const header = Buffer.from(JSON.stringify({ alg: "ES256", typ: "JWS", kid: key.publicRef, crit: ["exp"], exp: 0 })).toString("base64url");
+  const input = `${header}.${Buffer.from(canonicalStringify(payload)).toString("base64url")}`;
+  const signature = p256.sign(sha256(input), key.privateKey).toCompactRawBytes();
+  assert.throws(() => verifyJws(`${input}.${Buffer.from(signature).toString("base64url")}`, payload), { name: "ProtocolError", code: "SIGNING_DOMAIN_MISMATCH" });
+});
+
 test("JWS requires unpadded base64url and compact 64-byte ES256 signatures", () => {
   const payload = { n: "1" };
   const token = signJws(keyFromSeed("signer"), payload);
@@ -148,4 +176,12 @@ test("JWS round-trip and schema unknown fields", () => {
     objectId: "obj-1",
   }, { nonce: "nonce-0001", deadline: "2026-10-12T00:00:00Z" });
   validateBySchemaId("rwaix.signed.v1", signed);
+});
+
+test("every place that names the schema release names the same one", () => {
+  const read = (path: string) => readFileSync(new URL(`../../../${path}`, import.meta.url), "utf8");
+  for (const name of ["freeze.json", "schema-index.json"]) {
+    assert.equal((JSON.parse(read(`packages/schemas/v1/${name}`)) as { schemaRelease: string }).schemaRelease, SCHEMA_RELEASE, name);
+  }
+  assert.match(read("VERSION"), new RegExp(`^schema release ${SCHEMA_RELEASE}$`, "m"));
 });

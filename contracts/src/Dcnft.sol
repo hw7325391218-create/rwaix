@@ -43,6 +43,7 @@ contract Dcnft is Roles {
         onlyNonMainnet
         whenNotPaused
     {
+        if (to == address(0)) revert ZeroAddress();
         if (exists[tokenId]) revert Exists();
         exists[tokenId] = true;
         ownerOf[tokenId] = to;
@@ -63,6 +64,7 @@ contract Dcnft is Roles {
 
     function transferFrom(address from, address to, uint256 tokenId) external whenNotPaused {
         if (!transfersEnabled) revert TransfersDisabled();
+        if (to == address(0)) revert ZeroAddress();
         if (ownerOf[tokenId] != from) revert NotOwner();
         if (msg.sender != from) revert Unauthorized(REGISTRAR);
         ownerOf[tokenId] = to;

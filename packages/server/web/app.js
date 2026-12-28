@@ -249,11 +249,17 @@ function showReport(report) {
   showDisclosure(report.disclosure);
 }
 
+let latestRun = 0;
+
 async function run(id) {
+  const current = latestRun += 1;
   document.querySelectorAll("#scenarios button").forEach((button) => button.setAttribute("aria-pressed", button.dataset.id === id ? "true" : "false"));
   const response = await fetch(`/api/scenarios/${id}/run`, { method: "POST" });
+  const body = await response.json();
+  // A slower response must not replace the scenario selected after it.
+  if (current !== latestRun) return;
   view.id = id;
-  view.body = await response.json();
+  view.body = body;
   paint();
 }
 

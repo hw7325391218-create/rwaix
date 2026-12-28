@@ -7,6 +7,7 @@ test("eight application demos allow in-scope evidence and keep the fee split", (
   for (const id of PROFILE_IDS) {
     const report = runProfile(id);
     assert.equal(report.decision, "ALLOW", `${id} ${report.steps.map((step) => step.detail).join(";")}`);
+    assert.equal(report.commitment, "COMMITTED", id);
     assert.equal(report.outOfScope.decision, "DENY", id);
     assert.ok(report.outOfScope.reasonCodes.includes("DOMAIN_POLICY_SCOPE_MISMATCH"), id);
     assert.equal(report.feeSplit[0]?.assetId, "USD_TEST");

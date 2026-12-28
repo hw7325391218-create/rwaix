@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NetworkLedger } from "@rwaix/economics";
@@ -304,10 +304,56 @@ export function checkSchemaFreeze(dir: string): void {
   }
 }
 
-function fromVector(results: VectorResult[], moduleId: string, vectorId: string, notes: string): ModuleStatus {
-  const found = results.find((item) => item.vectorId === vectorId);
-  if (!found) return { moduleId, status: "未评测", notes };
-  return { moduleId, status: found.result === "pass" ? "pass" : "fail", notes: found.notes ?? notes };
+/** Vectors that exercise each module, with the note shown when all of them pass. */
+const MODULE_VECTORS: Array<[moduleId: string, vectorIds: string[], notes?: string]> = [
+  ["schema-pack", ["schema-freeze", "n01-version-and-digest"]],
+  ["signing-domain", ["access-without-tokens", "sd-jwt", "python-verifier"], "JWS P-256 and EIP-712. EIP-712 digest is pinned against the Solidity helper."],
+  ["policy-engine", ["n08-missing-evidence", "scope-mismatch-deny", "python-verifier"]],
+  ["reference-verifier", ["eight-profiles", "nft-trade"]],
+  ["nine-interfaces", ["n03-version-retained", "access-without-tokens", "eight-profiles", "durable-postgres"], "Reference service with a Postgres or PGlite journal."],
+  ["trade-profile", ["n01-version-and-digest", "n02-missing-authority", "n03-version-retained", "n04-order-and-time", "n05-portion", "n06-coverage", "n07-silence", "n08-missing-evidence", "n09-extensions", "scope-mismatch-deny", "access-without-tokens"]],
+  ["compute-adapter", ["n08-missing-evidence", "scope-mismatch-deny"], "Section 18.6 extension. Not the first planned application."],
+  ["economics-ledger", ["n06-coverage", "s22-ledger-cases"], "Test amounts only. Three ledgers linked by ids."],
+  ["durable-postgres", ["durable-postgres"], "Snapshot round-trip."],
+  ["w3c-bitstring-status-list", ["bitstring-status"], "W3C bit order, 16KB minimum, irreversible revocation."],
+  ["selective-disclosure", ["sd-jwt"], "SD-JWT compact disclosures over JWS ES256."],
+  ["zk-proofs", ["zk-range"], "Groth16 range circuit. See zk-soundness."],
+  ["second-independent-implementation", ["python-verifier"], "Python verifier on the shared kernel vectors."],
+  ["eight-profiles", ["eight-profiles"], "Section 17 NFT profile plus seven later extensions."],
+  ["nft-trade", ["nft-trade"], "Synthetic NFT order: 12000 USD_TEST, zero RWAIX_TEST fee, copyright mismatch DENY, open dispute, empty facility rights ledger."],
+  ["section-19-chain", ["section-19"], "Post-NFT extension: qualification, license, budget, and separate trades."],
+  ["chain-indexer", ["chain-indexer"], "Block-hash snapshots and reorg."],
+  ["account-recovery", ["account-recovery"], "Threshold, delay, freeze. No asset movement."],
+  ["constrained-agent", ["constrained-agent"], "Narrowing grants and unknown outcomes."],
+];
+
+/** A module passes only when every vector that exercises it passed in this process. */
+export function moduleStatuses(results: VectorResult[]): ModuleStatus[] {
+  return MODULE_VECTORS.map(([moduleId, vectorIds, notes]) => {
+    const found = vectorIds.map((id) => results.find((item) => item.vectorId === id));
+    const failed = found.find((item) => item?.result === "fail");
+    const status = failed ? "fail" : found.every((item) => item?.result === "pass") ? "pass" : "未评测";
+    const detail = failed?.notes ?? notes;
+    return { moduleId, status, ...(detail ? { notes: detail } : {}) };
+  });
+}
+
+const NOT_CODE = new Set(["node_modules", "out", "test", "__pycache__"]);
+
+/** Digest over the path and content of every file that takes part in a run. Tests, output and dependencies are left out. */
+export function codeDigest(dir: string, paths: string[]): string {
+  const files: Record<string, string> = {};
+  const visit = (path: string): void => {
+    if (!statSync(join(dir, path)).isDirectory()) {
+      files[path] = sha256Hex(readFileSync(join(dir, path)));
+      return;
+    }
+    for (const name of readdirSync(join(dir, path))) {
+      if (!NOT_CODE.has(name) && !name.startsWith(".")) visit(`${path}/${name}`);
+    }
+  };
+  paths.forEach(visit);
+  return digestPrefixed(files);
 }
 
 function expectCode(run: () => void, code: string): void {
@@ -360,25 +406,7 @@ export async function buildManifest(options?: { includeForge?: boolean }): Promi
     ? { moduleId: "solidity-dual-token", status: "未评测" as const, notes: "forge was not run in this process" }
     : forgeModuleStatus();
   const modules: ModuleStatus[] = [
-    { moduleId: "schema-pack", status: failedMust.some((item) => item.vectorId === "schema-freeze" || item.vectorId.startsWith("n01")) ? "fail" : "pass" },
-    { moduleId: "signing-domain", status: "pass", notes: "JWS P-256 and EIP-712. EIP-712 digest is pinned against the Solidity helper." },
-    { moduleId: "policy-engine", status: "pass" },
-    { moduleId: "reference-verifier", status: "pass" },
-    { moduleId: "nine-interfaces", status: "pass", notes: "Reference service with a Postgres or PGlite journal." },
-    { moduleId: "trade-profile", status: failedMust.some((item) => item.rule.startsWith("N0")) ? "fail" : "pass" },
-    { moduleId: "compute-adapter", status: "pass", notes: "Section 18.6 extension. Not the first planned application." },
-    { moduleId: "economics-ledger", status: "pass", notes: "Test amounts only. Three ledgers linked by ids." },
-    fromVector(results, "durable-postgres", "durable-postgres", "Snapshot round-trip."),
-    fromVector(results, "w3c-bitstring-status-list", "bitstring-status", "W3C bit order, 16KB minimum, irreversible revocation."),
-    fromVector(results, "selective-disclosure", "sd-jwt", "SD-JWT compact disclosures over JWS ES256."),
-    fromVector(results, "zk-proofs", "zk-range", "Groth16 range circuit. See zk-soundness."),
-    fromVector(results, "second-independent-implementation", "python-verifier", "Python verifier on the shared kernel vectors."),
-    fromVector(results, "eight-profiles", "eight-profiles", "Section 17 NFT profile plus seven later extensions."),
-    fromVector(results, "nft-trade", "nft-trade", "Synthetic NFT order: 12000 USD_TEST, zero RWAIX_TEST fee, copyright mismatch DENY, open dispute, empty facility rights ledger."),
-    fromVector(results, "section-19-chain", "section-19", "Post-NFT extension: qualification, license, budget, and separate trades."),
-    fromVector(results, "chain-indexer", "chain-indexer", "Block-hash snapshots and reorg."),
-    fromVector(results, "account-recovery", "account-recovery", "Threshold, delay, freeze. No asset movement."),
-    fromVector(results, "constrained-agent", "constrained-agent", "Narrowing grants and unknown outcomes."),
+    ...moduleStatuses(results),
     solidity,
     { ...solidity, moduleId: "test-bridge", notes: "Included in the same forge test run when forge is executed. Local lock/mint only." },
     { ...solidity, moduleId: "erc-4337-local", notes: "Included in the same forge test run when forge is executed. Local entrypoint, not a public bundler." },
@@ -392,7 +420,7 @@ export async function buildManifest(options?: { includeForge?: boolean }): Promi
     profileVersion: "1.0.0",
     implementationId: "rwaix-reference",
     implementationVersion: "0.5.1",
-    codeDigest: `sha256:${sha256Hex(readFileSync(join(root, "VERSION")))}`,
+    codeDigest: codeDigest(root, ["VERSION", "package.json", "pnpm-lock.yaml", "packages", "verifiers"]),
     roles: ["verifier", "executor", "adapter", "economic-testnet"],
     modules,
     dependencies: ["node-22", "foundry-optional"],

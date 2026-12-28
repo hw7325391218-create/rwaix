@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { request } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { start } from "../src/main.js";
 
 test("paper UI serves the NFT trade first and keeps static files intact", async () => {
@@ -113,6 +116,13 @@ test("paper UI serves the NFT trade first and keeps static files intact", async 
     assert.match(deployHtml, /src="deploy\.js"/);
     assert.doesNotMatch(deployHtml, /type="password"/);
     assert.doesNotMatch(deployHtml, /name="privateKey"/);
+    const guard = await fetch(`${base}/wallet-guard.js`);
+    assert.equal(guard.status, 200);
+    assert.match(guard.headers.get("content-type") ?? "", /^text\/javascript/);
+    await guard.text();
+    const garbled = await fetch(`${base}/api/network/confirm`, { method: "POST", body: Buffer.from([0x22, 0xff, 0x22]) });
+    assert.equal(garbled.status, 400);
+    assert.deepEqual(await garbled.json(), { error: "BAD_REQUEST" });
     const missing = await fetch(`${base}/%2e%2e/%2e%2e/package.json`);
     assert.notEqual(missing.status, 200);
     assert.doesNotMatch(await missing.text(), /rwaix-reference/);
@@ -142,5 +152,53 @@ test("paper UI serves the NFT trade first and keeps static files intact", async 
     started.server.close();
     await started.closed;
     await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("SIGTERM closes the server and keeps the journal", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "rwaix-stop-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  // The same command as deploy/Dockerfile.
+  const child = spawn(process.execPath, ["--import", "tsx", "packages/server/src/main.ts"], {
+    cwd: fileURLToPath(new URL("../../..", import.meta.url)),
+    env: { ...process.env, PORT: "0", DATA_DIR: dataDir, DATABASE_URL: "", RWAIX_NETWORK: "local" },
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  t.after(() => { child.kill("SIGKILL"); });
+  const exited = once(child, "exit");
+  let output = "";
+  for await (const chunk of child.stdout) {
+    output += String(chunk);
+    if (output.includes("\n")) break;
+  }
+  const base = /http:\/\/[\d.]+:\d+/.exec(output)?.[0];
+  const run = await fetch(`${base}/api/scenarios/identity/run`, { method: "POST" });
+  assert.equal(run.status, 200);
+  await run.text();
+  child.kill("SIGTERM");
+  assert.deepEqual(await exited, [0, null]);
+  const restarted = await start({ host: "127.0.0.1", port: 0, databaseUrl: "", dataDir });
+  const health = await (await fetch(`http://${restarted.host}:${restarted.port}/health`)).json() as { journal: number };
+  assert.equal(health.journal, 1);
+  restarted.server.close();
+  await restarted.closed;
+});
+
+test("both servers start when their path leads through a symlink", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "rwaix-link-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const root = fileURLToPath(new URL("../../..", import.meta.url));
+  await symlink(root, join(directory, "current"));
+  for (const script of ["server/src/main.ts", "vc-api/src/main.ts"]) {
+    const child = spawn(process.execPath, ["--import", "tsx", join(directory, "current/packages", script)], {
+      cwd: root,
+      env: { ...process.env, PORT: "0", VC_API_PORT: "0", DATA_DIR: join(directory, "data"), DATABASE_URL: "", RWAIX_NETWORK: "local" },
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const exited = once(child, "exit");
+    const [output] = await Promise.race([once(child.stdout, "data"), exited]);
+    child.kill("SIGKILL");
+    await exited;
+    assert.match(String(output), /^RWAIX .* http:\/\/127\.0\.0\.1:\d+/, script);
   }
 });

@@ -43,6 +43,9 @@ export class FakeChain implements ChainRpc {
   }
 }
 
+/** Blocks read when there is nothing stored to continue from: twice the default mainnet finality depth. */
+const MAX_BLOCKS_PER_POLL = 128;
+
 /**
  * Follows one chain. An operation is COMMITTED before inclusion, INCLUDED when
  * a block hash is known, FINAL after `finalityDepth` confirmations, and
@@ -75,42 +78,89 @@ export class ChainIndexer {
     );
   }
 
+  /**
+   * Adds the blocks since the last poll, then moves the operations. Stored canonical blocks always form
+   * chains that were read from the node, so a poll that stops part-way is completed by the next one.
+   */
   async poll(): Promise<void> {
     const latest = await this.rpc.latest();
     if (!latest) return;
-    for (let height = 1; height <= latest.number; height += 1) {
-      const block = await this.rpc.block(height);
-      if (!block) continue;
-      const rows = await this.sql.query<{ block_hash: string; canonical: boolean }>(
-        "SELECT block_hash, canonical FROM chain_blocks WHERE chain_id = $1 AND height = $2 AND canonical = true",
-        [this.chainId, height],
-      );
-      const canonical = rows[0];
-      if (canonical && canonical.block_hash !== block.hash) {
-        await this.sql.query(
-          "UPDATE chain_blocks SET canonical = false WHERE chain_id = $1 AND height = $2 AND block_hash = $3",
-          [this.chainId, height, canonical.block_hash],
-        );
-        await this.sql.query(
-          `UPDATE chain_ops SET state = 'REORGED' WHERE chain_id = $1 AND block_hash = $2 AND state IN ('INCLUDED', 'FINAL')`,
-          [this.chainId, canonical.block_hash],
-        );
-      }
+    const fork = await this.forkPoint(latest);
+    if (fork.replaced) {
+      // Operations first: until the blocks are updated, the next poll still finds the fork.
+      await this.sql.query("UPDATE chain_ops SET state = 'INCLUDED' WHERE chain_id = $1 AND height > $2 AND state = 'FINAL'", [this.chainId, fork.height]);
+      await this.sql.query("UPDATE chain_blocks SET canonical = false WHERE chain_id = $1 AND height > $2 AND canonical", [this.chainId, fork.height]);
+    }
+    const first = Math.max(fork.height + 1, latest.number - MAX_BLOCKS_PER_POLL + 1);
+    let parentHash = first === fork.height + 1 ? fork.hash : undefined;
+    for (let height = first; height <= latest.number; height += 1) {
+      const block = await this.blockAt(height, latest);
+      if (parentHash !== undefined && block.parentHash !== parentHash) throw new Error("the chain changed while it was being read");
       await this.sql.query(
         `INSERT INTO chain_blocks (chain_id, height, block_hash, parent_hash, canonical) VALUES ($1, $2, $3, $4, true)
          ON CONFLICT (chain_id, height, block_hash) DO UPDATE SET canonical = true`,
         [this.chainId, height, block.hash, block.parentHash],
       );
+      parentHash = block.hash;
     }
-    const included = await this.sql.query<{ op_id: string; height: string }>(
-      "SELECT op_id, height::text AS height FROM chain_ops WHERE chain_id = $1 AND state = 'INCLUDED'",
+    await this.sql.query(
+      `UPDATE chain_ops AS op SET state = 'REORGED' FROM chain_blocks AS block
+       WHERE op.chain_id = $1 AND op.state = 'INCLUDED' AND block.chain_id = op.chain_id AND block.height = op.height
+         AND ((block.block_hash = op.block_hash AND NOT block.canonical) OR (block.block_hash <> op.block_hash AND block.canonical))`,
       [this.chainId],
     );
-    for (const op of included) {
-      if (latest.number - Number(op.height) + 1 >= this.finalityDepth) {
-        await this.sql.query("UPDATE chain_ops SET state = 'FINAL' WHERE chain_id = $1 AND op_id = $2", [this.chainId, op.op_id]);
-      }
+    const deep = await this.sql.query<{ op_id: string; height: string; block_hash: string; canonical_hash: string | null }>(
+      `SELECT op.op_id, op.height::text AS height, op.block_hash, block.block_hash AS canonical_hash
+       FROM chain_ops AS op LEFT JOIN chain_blocks AS block ON block.chain_id = op.chain_id AND block.height = op.height AND block.canonical
+       WHERE op.chain_id = $1 AND op.state = 'INCLUDED' AND op.height <= $2`,
+      [this.chainId, latest.number - this.finalityDepth + 1],
+    );
+    for (const op of deep) {
+      // Only blocks older than the stored ones have to be looked up.
+      const hash = op.canonical_hash ?? (await this.rpc.block(Number(op.height)))?.hash;
+      if (!hash) continue;
+      await this.sql.query(
+        "UPDATE chain_ops SET state = $4 WHERE chain_id = $1 AND op_id = $2 AND block_hash = $3 AND state = 'INCLUDED'",
+        [this.chainId, op.op_id, op.block_hash, hash === op.block_hash ? "FINAL" : "REORGED"],
+      );
     }
+  }
+
+  /**
+   * The newest stored canonical block that is still on the chain, and whether newer ones were replaced.
+   * A head below the stored blocks is not a reorg by itself: another node behind the same URL may lag.
+   */
+  private async forkPoint(latest: ChainBlock): Promise<{ height: number; hash?: string; replaced: boolean }> {
+    let fork: { height: number; hash?: string } = { height: 0 };
+    let replaced = false;
+    let low = 0;
+    let high = latest.number;
+    let probe = high;
+    // Usually the first probe matches. Otherwise bisect, because the ancestors of a block on the chain are on it too.
+    while (low < high) {
+      const rows = await this.sql.query<{ stored: string; block_hash: string }>(
+        `SELECT height::text AS stored, block_hash FROM chain_blocks
+         WHERE chain_id = $1 AND canonical AND height > $2 AND height <= $3 ORDER BY height DESC LIMIT 1`,
+        [this.chainId, low, probe],
+      );
+      const height = Number(rows[0]?.stored);
+      const hash = rows[0]?.block_hash;
+      if (hash !== undefined && (await this.blockAt(height, latest)).hash !== hash) {
+        replaced = true;
+        high = height - 1;
+      } else {
+        if (hash !== undefined) fork = { height, hash };
+        low = probe;
+      }
+      probe = Math.ceil((low + high) / 2);
+    }
+    return { ...fork, replaced };
+  }
+
+  private async blockAt(height: number, latest: ChainBlock): Promise<ChainBlock> {
+    const block = height === latest.number ? latest : await this.rpc.block(height);
+    if (!block) throw new Error(`no block at ${height}`);
+    return block;
   }
 
   async state(opId: string): Promise<ChainState | undefined> {

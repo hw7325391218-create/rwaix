@@ -1,4 +1,4 @@
-import { ProtocolError } from "@rwaix/protocol";
+import { ProtocolError, assertIso } from "@rwaix/protocol";
 
 export interface AgentGrant {
   grantId: string;
@@ -32,6 +32,7 @@ interface StoredGrant extends Omit<AgentGrant, "cap" | "delegated"> {
 /**
  * Section 14 constrained agent budget.
  * Child grants can only narrow tools, payees, assets, expiry, and amount.
+ * Freezing a grant also stops every grant delegated from it.
  * Untrusted text is never read. OUTCOME_UNKNOWN keeps the reservation.
  */
 export class BudgetLedger {
@@ -51,6 +52,7 @@ export class BudgetLedger {
   }): AgentGrant {
     if (this.grants.has(input.grantId)) throw new ProtocolError("STATE_CONFLICT", "grant exists");
     if (input.cap < 0n) throw new ProtocolError("SCHEMA_INVALID", "cap");
+    assertIso(input.expiry);
     const grant: StoredGrant = { ...input, delegated: 0n, spent: 0n, reserved: 0n, frozen: false };
     this.grants.set(input.grantId, grant);
     return this.view(input.grantId);
@@ -67,10 +69,11 @@ export class BudgetLedger {
     allowRedelegate: boolean;
   }): AgentGrant {
     const parent = this.must(parentId);
-    if (parent.frozen) throw new ProtocolError("STATE_CONFLICT", "grant is frozen");
+    this.assertNotFrozen(parent);
     if (!parent.allowRedelegate) throw new ProtocolError("UNAUTHORIZED", "parent forbids redelegation");
     if (this.grants.has(child.grantId)) throw new ProtocolError("STATE_CONFLICT", "grant exists");
     if (child.cap < 0n) throw new ProtocolError("SCHEMA_INVALID", "cap");
+    assertIso(child.expiry);
     if (child.expiry > parent.expiry) throw new ProtocolError("STATE_CONFLICT", "child expiry exceeds the parent");
     if (child.allowRedelegate && !parent.allowRedelegate) throw new ProtocolError("UNAUTHORIZED", "child cannot add redelegation");
     assertSubset(child.tools, parent.tools, "tool");
@@ -104,7 +107,7 @@ export class BudgetLedger {
     void input.note;
     if (this.reservations.has(input.opId)) throw new ProtocolError("STATE_CONFLICT", "reservation exists");
     const grant = this.must(input.grantId);
-    if (grant.frozen) throw new ProtocolError("STATE_CONFLICT", "grant is frozen");
+    this.assertNotFrozen(grant);
     if (input.now > grant.expiry) throw new ProtocolError("EXPIRED", "agent grant expired");
     if (!grant.tools.includes(input.tool)) throw new ProtocolError("UNAUTHORIZED", "tool is outside the grant");
     if (!grant.payees.includes(input.payee)) throw new ProtocolError("UNAUTHORIZED", "payee is outside the grant");
@@ -193,6 +196,12 @@ export class BudgetLedger {
 
   private remaining(grant: StoredGrant): bigint {
     return grant.cap - grant.spent - grant.reserved - grant.delegated;
+  }
+
+  private assertNotFrozen(grant: StoredGrant): void {
+    for (let item: StoredGrant | undefined = grant; item; item = item.parentId === undefined ? undefined : this.must(item.parentId)) {
+      if (item.frozen) throw new ProtocolError("STATE_CONFLICT", "grant is frozen");
+    }
   }
 
   private must(grantId: string): StoredGrant {
