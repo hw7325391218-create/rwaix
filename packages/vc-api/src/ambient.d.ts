@@ -10,6 +10,10 @@ declare module "@digitalbazaar/vc" {
     presentationResult?: VerificationResult;
     credentialResults?: VerificationResult[];
   }
+  /** Requires that the controller of the verification method is the issuer of the credential. */
+  export class CredentialIssuancePurpose {
+    constructor(options?: Record<string, unknown>);
+  }
   export function issue(options: Record<string, unknown>): Promise<Record<string, unknown>>;
   export function verifyCredential(options: Record<string, unknown>): Promise<VerificationResult>;
   export function verify(options: Record<string, unknown>): Promise<PresentationResult>;
@@ -46,6 +50,35 @@ declare module "@digitalbazaar/did-method-key" {
     get(options: { did?: string; url?: string }): Promise<unknown>;
   }
   export function driver(): DidKeyDriver;
+}
+
+declare module "jsonld" {
+  const jsonld: {
+    expand(input: object, options: Record<string, unknown>): Promise<Record<string, unknown>[]>;
+  };
+  export default jsonld;
+}
+
+declare module "jsonld/lib/ContextResolver.js" {
+  export interface ActiveContext {
+    mappings: Map<string, { "@id"?: unknown } | null>;
+    "@vocab"?: unknown;
+    "@base"?: unknown;
+  }
+  export interface ResolvedContext {
+    document: unknown;
+    getProcessed(active: ActiveContext): unknown;
+    setProcessed(active: ActiveContext, processed: { context?: ActiveContext }): void;
+  }
+  export interface ResolveOptions {
+    activeCtx: ActiveContext;
+    context: unknown;
+  }
+  /** Finds the contexts that a document names, and keeps them in the given cache. */
+  export default class ContextResolver {
+    constructor(options: { sharedCache: Map<string, unknown> });
+    resolve(options: ResolveOptions): Promise<ResolvedContext[]>;
+  }
 }
 
 declare module "jsonld-signatures" {

@@ -68,6 +68,7 @@ const claiming = (...territories: unknown[]): Change =>
 
 const [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map((id) => node(id)) as [Node, Node, Node, Node, Node];
 const hour = rule("evidenceFresh", { maxAgeSeconds: 3600 });
+const hourForAll = rule("evidenceFresh", { maxAgeSeconds: 3600, everyNode: true });
 const notRevoked = rule("statusNotIn", { forbidden: ["REVOKED", "SUSPENDED", "EXPIRED"] });
 const active = { subjectRef: "license", status: "ACTIVE" };
 const revoked = { subjectRef: "license", status: "REVOKED" };
@@ -118,6 +119,13 @@ const cases: Array<[id: string, intended: string, ...changes: Change[]]> = [
   ["fresh-bad-timestamp", "error SCHEMA_INVALID", hour, captured("2026-04-31T00:00:00Z")],
   ["fresh-negative-age", "error SCHEMA_INVALID", rule("evidenceFresh", { maxAgeSeconds: -1 })],
   ["fresh-age-as-string", "error SCHEMA_INVALID", rule("evidenceFresh", { maxAgeSeconds: "3600" })],
+  ["fresh-undated-node-ignored", "ALLOW OK", hour, captured(NOW, undefined)],
+  ["fresh-every-node-dated", "ALLOW OK", hourForAll, captured(NOW, "2026-10-10T23:00:00Z")],
+  ["fresh-every-node-one-undated", "INDETERMINATE EVIDENCE_UNAVAILABLE", hourForAll, captured(NOW, undefined)],
+  ["fresh-every-node-stale-before-undated", "DENY EVIDENCE_STALE", hourForAll, captured(undefined, "2026-10-09T00:00:00Z")],
+  ["fresh-every-node-switched-off", "ALLOW OK", rule("evidenceFresh", { maxAgeSeconds: 3600, everyNode: false }), captured(NOW, undefined)],
+  ["fresh-every-node-not-a-boolean", "error SCHEMA_INVALID", rule("evidenceFresh", { maxAgeSeconds: 3600, everyNode: "true" })],
+  ["param-optional-of-another-rule", "error UNKNOWN_FIELD", rule("purposeEquals", { purpose: "content.license.verify", everyNode: true })],
   ["fresh-age-as-boolean", "error SCHEMA_INVALID", rule("evidenceFresh", { maxAgeSeconds: true })],
   ["fresh-from-year-zero", "ALLOW OK", rule("evidenceFresh", { maxAgeSeconds: 63_958_896_000 }), captured("0000-01-01T00:00:00Z")],
   ["fresh-from-year-zero-stale", "DENY EVIDENCE_STALE", rule("evidenceFresh", { maxAgeSeconds: 63_958_895_999 }), captured("0000-01-01T00:00:00Z")],

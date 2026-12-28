@@ -109,6 +109,11 @@ const PARAMS: Record<string, readonly string[]> = {
   domainScopeMatch: ["fields"],
 };
 
+/** An engine that does not know one of these refuses the policy, so it cannot give a different decision. */
+const OPTIONAL_PARAMS: Record<string, readonly string[]> = {
+  evidenceFresh: ["everyNode"],
+};
+
 interface GraphFacts {
   cyclic: boolean;
   nodes: number;
@@ -192,7 +197,9 @@ function checkParams(predicate: string, params: Record<string, unknown>): void {
   if (!Object.hasOwn(PARAMS, predicate)) throw new ProtocolError("UNKNOWN_PREDICATE", predicate);
   const allowed = PARAMS[predicate];
   for (const key of Object.keys(params)) {
-    if (!allowed.includes(key)) throw new ProtocolError("UNKNOWN_FIELD", `unknown param ${predicate}.${key}`);
+    if (!allowed.includes(key) && !OPTIONAL_PARAMS[predicate]?.includes(key)) {
+      throw new ProtocolError("UNKNOWN_FIELD", `unknown param ${predicate}.${key}`);
+    }
   }
   for (const key of allowed) {
     if (!Object.hasOwn(params, key)) throw new ProtocolError("SCHEMA_INVALID", `missing param ${predicate}.${key}`);
@@ -247,16 +254,19 @@ function evalRule(
       return deny(id, predicate, "POLICY_NOT_SATISFIED");
     }
     case "evidenceFresh": {
-      const maxAge = params.maxAgeSeconds;
+      const { maxAgeSeconds: maxAge, everyNode = false } = params;
       if (typeof maxAge !== "number" || !Number.isSafeInteger(maxAge) || maxAge < 0) {
         throw new ProtocolError("SCHEMA_INVALID", "maxAgeSeconds");
       }
+      if (typeof everyNode !== "boolean") throw new ProtocolError("SCHEMA_INVALID", "everyNode");
       const stamped = graph.nodes.filter((node) => node.capturedAt);
       if (stamped.length === 0) return indet(id, predicate, "EVIDENCE_UNAVAILABLE");
       for (const node of stamped) {
         const age = secondsBetween(evaluationTime, node.capturedAt as string);
         if (age < 0 || age > maxAge) return deny(id, predicate, "EVIDENCE_STALE");
       }
+      // Without `everyNode`, one dated node is enough and nodes without a time go unnoticed.
+      if (everyNode && stamped.length < graph.nodes.length) return indet(id, predicate, "EVIDENCE_UNAVAILABLE");
       return pass(id, predicate);
     }
     case "fieldEquals": {

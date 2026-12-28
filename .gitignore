@@ -5,6 +5,7 @@ coverage/
 .DS_Store
 contracts/out/
 contracts/cache/
+/cache/
 contracts/broadcast/
 contracts/lib/
 .env

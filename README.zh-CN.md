@@ -62,7 +62,7 @@ English: [README.md](README.md).
 | DID（`did:key`、`did:web`）与 JWS 可验证凭证 | 已实现。不是完整的 JSON-LD VC 数据模型 |
 | 账户恢复（门槛、延迟、冻结） | 已实现。恢复不移动资产，也不恢复已撤销凭证 |
 | 受限 Agent 预算 | 已实现。子授权只能收窄 |
-| 本地 ERC-4337 形态账户 | 本地入口点的 Forge 测试。不是规范捆绑器，HTTP 执行器也不调用它 |
+| 本地 ERC-4337 形态账户 | 本地入口点的 Forge 测试。`ScopedAccount` 把会话密钥限制在一个函数上。不是规范捆绑器，HTTP 执行器也不调用它 |
 | 本地双链锁定/铸造 | Forge 测试加上 compose 部署。不是生产桥，也不是轻客户端 |
 | Python 内核核验器 | 实现全部策略规则，并通过共享的规范化、策略、SD-JWT 与状态向量。它不运行 Groth16 |
 | 托管、真实支付通道、ERC-5484 认证 | 未评测 |
@@ -80,9 +80,22 @@ English: [README.md](README.md).
 
 策略结论为 `ALLOW`、`DENY` 或 `INDETERMINATE`。证据缺失是 `INDETERMINATE`，不是 `ALLOW`。环是 `DENY`。深度、节点、边和超时预算失败即关闭，不签发 ALLOW 回执。未知的必填字段被拒绝。已登记的可选扩展予以保留。
 
+### 核验证据
+
+默认情况下，回执只说明结论由调用方提供的证据推出，并不说明这些证据属实。启用 `checkedEvidence` 选项的服务只为自己核验过的证据签发回执：
+
+- 图中的每个凭证都已连同签发者的签名提交，且 `issuerKeys` 仍返回该签名密钥；其主体与本次评估一致，在评估时有效，并且包含其节点所写的内容。节点上的时间不得晚于签发者签名的 `validFrom`。策略若用 `domainScopeMatch` 将某项声明与条款比对，节点就不能省略该声明。
+- 其他节点必须由其中写明的控制者（`p256:…`）提交过同一张图。
+- 对象若绑定了主体，必须是同一主体；状态与本服务的记录一致，评估时间与服务时钟相差不超过五分钟。
+- `prepareIntent` 拒绝未经此核验签发的回执。
+
+服务不核验证据是否有缺漏，也不核验两个凭证之间的边或凭证内的 `statusRef`。观察节点只表明其控制者的说法，而调用方自己也可以是控制者。策略和条款仍由调用方选择，因此应将 `policyDigest` 与预期的策略比对。这类服务应使用单独的核验密钥和真实时钟，用法见 [README.md](README.md#checked-evidence)。为已有服务启用此选项时，应同时更换核验密钥：之前的回执看上去没有区别，重复旧请求也会返回旧回执。
+
+另有两项更严格的规则只在使用时生效：`evidenceFresh` 的参数 `everyNode: true` 要求每个节点都带时间，否则即使启用 `checkedEvidence`，调用方也可以省略旧凭证的时间；`proposeReward` 登记的奖励申请由 `REWARD_APPROVER` 决定，而 `submitReward` 一步完成批准。
+
 ## 运行测试
 
-需要 Node.js 22 与 pnpm 10.33.3（见根目录 `package.json` 的 `packageManager`）。只有合约任务需要 Foundry。
+需要 Node.js 22.12 或更高的 22 版本，以及 pnpm 10.33.3（见根目录 `package.json` 的 `packageManager`）。只有合约任务需要 Foundry。
 
 ```bash
 pnpm install --frozen-lockfile

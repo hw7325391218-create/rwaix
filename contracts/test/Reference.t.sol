@@ -126,6 +126,103 @@ contract ReferenceTest is Test {
         vm.stopPrank();
     }
 
+    function test_unknownPaymentIsResolvedByItsOwnRole() public {
+        bytes32 role = fees.OUTCOME_RESOLVER();
+        address resolver = address(0x4E501);
+        vm.startPrank(admin);
+        fees.openObligation(bytes32("fee"), FeeModule.Kind.NetworkFee, RWAIX, 100);
+        fees.reserve(bytes32("fee"), bytes32("a1"), RWAIX, 40);
+        fees.reserve(bytes32("fee"), bytes32("a2"), RWAIX, 30);
+        fees.reserve(bytes32("fee"), bytes32("a3"), RWAIX, 10);
+        fees.markUnknown(bytes32("a1"));
+        fees.markUnknown(bytes32("a1"));
+        fees.markUnknown(bytes32("a2"));
+        assertEq(fees.openUnknowns(bytes32("fee")), 2);
+        vm.expectRevert(abi.encodeWithSelector(Roles.Unauthorized.selector, role));
+        fees.resolveUnknown(bytes32("a1"), false);
+        fees.grantRole(role, resolver);
+        vm.stopPrank();
+
+        vm.startPrank(resolver);
+        vm.expectRevert(FeeModule.StateConflict.selector);
+        fees.resolveUnknown(bytes32("a3"), false);
+        vm.expectRevert(FeeModule.StateConflict.selector);
+        fees.resolveUnknown(bytes32("none"), false);
+        fees.resolveUnknown(bytes32("a1"), false);
+        assertEq(fees.coverage(bytes32("fee")), 40);
+        vm.expectRevert(FeeModule.StateConflict.selector);
+        fees.resolveUnknown(bytes32("a1"), false);
+        vm.stopPrank();
+
+        // The second unknown payment still blocks the obligation.
+        vm.startPrank(admin);
+        vm.expectRevert(FeeModule.OutcomeUnknown.selector);
+        fees.reserve(bytes32("fee"), bytes32("a4"), RWAIX, 1);
+        vm.expectRevert(FeeModule.OutcomeUnknown.selector);
+        fees.confirmFailed(bytes32("a3"));
+        vm.stopPrank();
+        vm.prank(resolver);
+        fees.resolveUnknown(bytes32("a2"), true);
+        assertEq(fees.coverage(bytes32("fee")), 40);
+        assertEq(fees.openUnknowns(bytes32("fee")), 0);
+
+        vm.startPrank(admin);
+        vm.expectRevert(FeeModule.StateConflict.selector);
+        fees.markUnknown(bytes32("a2"));
+        vm.expectRevert(FeeModule.StateConflict.selector);
+        fees.confirmFailed(bytes32("a2"));
+        vm.expectRevert(FeeModule.Overspend.selector);
+        fees.reserve(bytes32("fee"), bytes32("a4"), RWAIX, 61);
+        fees.reserve(bytes32("fee"), bytes32("a4"), RWAIX, 60);
+        assertEq(fees.coverage(bytes32("fee")), 100);
+        vm.stopPrank();
+    }
+
+    function test_quoteStaysWithinItsMaximum() public {
+        bytes32 role = fees.OUTCOME_RESOLVER();
+        vm.startPrank(admin);
+        fees.grantRole(role, admin);
+        fees.openObligation(bytes32("fee"), FeeModule.Kind.NetworkFee, RWAIX, 1000);
+        // An attempt without a quote has zero in its place.
+        vm.expectRevert(FeeModule.StateConflict.selector);
+        fees.acceptQuote(bytes32(0), RWAIX, address(token), 18, 100, 40, uint64(block.timestamp + 1 days), bytes32("fee"));
+        fees.acceptQuote(bytes32("q1"), RWAIX, address(token), 18, 100, 40, uint64(block.timestamp + 1 days), bytes32("fee"));
+        fees.reserveQuote(bytes32("q1"), bytes32("a1"), 40);
+        fees.reserveQuote(bytes32("q1"), bytes32("a2"), 40);
+        vm.expectRevert(FeeModule.Overspend.selector);
+        fees.reserveQuote(bytes32("q1"), bytes32("a3"), 40);
+        // A quote that is used up does not hide a better reason.
+        vm.expectRevert(FeeModule.DuplicateAttempt.selector);
+        fees.reserveQuote(bytes32("q1"), bytes32("a2"), 40);
+        assertEq(_consumed("q1"), 80);
+        assertEq(fees.coverage(bytes32("fee")), 80);
+
+        // Only a payment that has certainly failed gives its amount back.
+        fees.confirmFailed(bytes32("a1"));
+        assertEq(_consumed("q1"), 40);
+        fees.reserveQuote(bytes32("q1"), bytes32("a3"), 40);
+        fees.markUnknown(bytes32("a2"));
+        fees.markUnknown(bytes32("a3"));
+        vm.expectRevert(FeeModule.OutcomeUnknown.selector);
+        fees.reserveQuote(bytes32("q1"), bytes32("a4"), 40);
+        assertEq(_consumed("q1"), 80);
+        fees.resolveUnknown(bytes32("a2"), true);
+        assertEq(_consumed("q1"), 80);
+        fees.resolveUnknown(bytes32("a3"), false);
+        assertEq(_consumed("q1"), 40);
+        assertEq(fees.coverage(bytes32("fee")), 40);
+
+        // An attempt without a quote leaves quotes alone.
+        fees.reserve(bytes32("fee"), bytes32("a4"), RWAIX, 40);
+        fees.confirmFailed(bytes32("a4"));
+        assertEq(_consumed("q1"), 40);
+        vm.stopPrank();
+    }
+
+    function _consumed(bytes32 quoteId) internal view returns (uint256 consumed) {
+        (, , , , , consumed, , , ) = fees.quotes(quoteId);
+    }
+
     function test_section22_duplicateReward() public {
         vm.startPrank(admin);
         rewards.setBudget(bytes32("2026-10"), 100);
@@ -248,6 +345,47 @@ contract ReferenceTest is Test {
         registry.transition(bytes32("obj"), ObjectRegistry.Lifecycle.Active);
         vm.prank(user);
         registry.transition(bytes32("obj"), ObjectRegistry.Lifecycle.Retired);
+    }
+
+    function test_namedIdsBelongToTheirController() public {
+        address other = address(0xBAD);
+        bytes32 id = registry.namedId(user, bytes32("render-1"));
+        assertEq(bytes8(id), registry.NAMED_PREFIX());
+        assertTrue(id != registry.namedId(other, bytes32("render-1")));
+        assertTrue(id != registry.namedId(user, bytes32("render-2")));
+
+        vm.prank(other);
+        vm.expectRevert(ObjectRegistry.ReservedId.selector);
+        registry.register(id, other);
+        vm.prank(admin);
+        vm.expectRevert(ObjectRegistry.ReservedId.selector);
+        registry.register(id, admin);
+        vm.prank(other);
+        assertTrue(registry.registerNamed(bytes32("render-1")) != id);
+
+        vm.startPrank(user);
+        assertEq(registry.registerNamed(bytes32("render-1")), id);
+        vm.expectRevert(ObjectRegistry.VersionConflict.selector);
+        registry.registerNamed(bytes32("render-1"));
+        registry.publish(id, 1, bytes32("digest-1"));
+        vm.stopPrank();
+        (ObjectRegistry.Lifecycle state, uint64 version, address controller) = registry.objects(id);
+        assertEq(uint256(state), uint256(ObjectRegistry.Lifecycle.Active));
+        assertEq(version, 1);
+        assertEq(controller, user);
+
+        // Other IDs still go to whoever registers first.
+        vm.prank(other);
+        registry.register(bytes32("render-1"), other);
+        vm.prank(user);
+        vm.expectRevert(ObjectRegistry.VersionConflict.selector);
+        registry.register(bytes32("render-1"), user);
+
+        vm.prank(admin);
+        registry.pause(1 days);
+        vm.prank(user);
+        vm.expectRevert(Roles.Paused.selector);
+        registry.registerNamed(bytes32("render-2"));
     }
 
     function test_testTokensRefuseTheZeroAddress() public {

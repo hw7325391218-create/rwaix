@@ -35,7 +35,7 @@ The shell script prints estimated gas and wei cost, then waits. Mainnet waits un
 
 ## Mainnet deployment
 
-1. Install Foundry (`forge` and `cast` 1.x) and Node 22. Open the hardware wallet's Ethereum app, or install a browser wallet. Fund that address with enough ETH for two contract creations. This repository cannot estimate your exact fee until you point it at your RPC.
+1. Install Foundry (`forge` and `cast` 1.x) and Node 22.12 or a later 22. Open the hardware wallet's Ethereum app, or install a browser wallet. Fund that address with enough ETH for two contract creations. This repository cannot estimate your exact fee until you point it at your RPC.
 2. Choose an HTTPS RPC you control. Do not commit it. A URL with an API key stays in your shell for one process and is redacted to the host in `/api/network`.
 3. Export only these values. Do not export a private key.
 
@@ -66,18 +66,19 @@ contracts/script/deploy-issuance.sh --ledger
 6. Copy the two addresses from the Forge broadcast log. Check them before any indexer points at them:
 
 ```bash
-cast call "$RWAIX_TOKEN_ADDRESS" "totalSupply()(uint256)" --rpc-url "$RWAIX_RPC_URL"
-cast call "$RWAIX_TOKEN_ADDRESS" "issuanceEnabled()(bool)" --rpc-url "$RWAIX_RPC_URL"
-cast call "$RWAIX_DCNFT_ADDRESS" "issuanceEnabled()(bool)" --rpc-url "$RWAIX_RPC_URL"
+export RWAIX_TOKEN_ADDRESS='0xDeployedRwaix'
+export RWAIX_DCNFT_ADDRESS='0xDeployedDcnft'
+export ETH_RPC_URL="$RWAIX_RPC_URL"
+cast call "$RWAIX_TOKEN_ADDRESS" "totalSupply()(uint256)"
+cast call "$RWAIX_TOKEN_ADDRESS" "issuanceEnabled()(bool)"
+cast call "$RWAIX_DCNFT_ADDRESS" "issuanceEnabled()(bool)"
 ```
 
-Expect supply `0` and both issuance flags `false`.
+Expect supply `0` and both issuance flags `false`. `cast` reads `ETH_RPC_URL` from the environment, so other users of the machine cannot see the URL in the process list.
 
 7. Restart the API so the indexer and the deployment verifier follow that RPC. Finality depth defaults to 64 blocks on mainnet. The process refuses to start unless the typed confirmation is present as well as the opt-in flag:
 
 ```bash
-export RWAIX_TOKEN_ADDRESS='0xDeployedRwaix'
-export RWAIX_DCNFT_ADDRESS='0xDeployedDcnft'
 export RWAIX_MAINNET_CONFIRMATION=MAINNET
 export RWAIX_FINALITY_DEPTH=64
 pnpm start
@@ -118,4 +119,4 @@ Anvil impersonates its well-known local account on that loopback port. The scrip
 
 ## After deployment
 
-Do not call `enableIssuance`. Do not grant `MINTER` or `REGISTRAR`. Those calls exist on the contracts so a later, separate compliance process can be explicit. They are not part of this install. Pause with the pauser role if you need to halt transfers for at most 7 days. `emergencyPause` uses that same maximum.
+Do not call `enableIssuance`. Do not grant `MINTER` or `REGISTRAR`. Those calls exist on the contracts so a later, separate compliance process can be explicit. They are not part of this install. Pause with the pauser role if you need to halt transfers for at most 7 days. `emergencyPause` uses that same maximum. The holder of the role can start the next pause right away. If the pauser should not be able to keep the transfers halted, give the role to a `PauseGuard` instead, as described in `docs/recovery-runbook.md`.

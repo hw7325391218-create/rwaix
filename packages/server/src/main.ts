@@ -8,10 +8,10 @@ import { buildManifest } from "@rwaix/conformance";
 import { didDocument, didKeyFromSigner, didWeb } from "@rwaix/identity";
 import { ChainIndexer, JsonRpcChain } from "@rwaix/indexer";
 import { creationCode, redactRpc, resolveNetwork, verifyDeployment, type NetworkConfig } from "@rwaix/network";
-import { journalLength, openDatabase, saveDocument } from "@rwaix/persistence";
+import { journalLength, openDatabase, saveDocument, trimJournal } from "@rwaix/persistence";
 import { keyFromSeed } from "@rwaix/protocol";
 import { PROFILE_IDS, runCrossScenario, runProfile } from "@rwaix/scenarios";
-import { handleVcApi, readRequestBody, VcApiError } from "@rwaix/vc-api";
+import { assertIssuerGuarded, handleVcApi, readRequestBody, VcApiError } from "@rwaix/vc-api";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "../web");
 const issuer = keyFromSeed("server-issuer");
@@ -70,9 +70,19 @@ function initCode(contractName: string, admin: string): string {
   return creationCode(bytecode, admin);
 }
 
+/** The number of journal entries to keep. Without the setting, the journal keeps everything. */
+function journalLimit(): number | undefined {
+  const value = process.env.RWAIX_JOURNAL_KEEP?.trim();
+  if (!value) return undefined;
+  if (!/^[1-9]\d{0,8}$/.test(value)) throw new Error("RWAIX_JOURNAL_KEEP must be a whole number from 1");
+  return Number(value);
+}
+
 export async function start(options?: { host?: string; port?: number; databaseUrl?: string; dataDir?: string }) {
   const host = options?.host ?? process.env.BIND_HOST ?? "127.0.0.1";
   const port = options?.port ?? Number(process.env.PORT ?? 8787);
+  assertIssuerGuarded(host);
+  const journalKeep = journalLimit();
   const network = resolveNetwork(process.env);
   const mode = network.mainnet ? "mainnet-opt-in" : "paper-test-only";
   const databaseUrl = options?.databaseUrl ?? process.env.DATABASE_URL;
@@ -80,6 +90,10 @@ export async function start(options?: { host?: string; port?: number; databaseUr
   let journal = 0;
   let chainHead = "not-configured";
   let conformance: ReturnType<typeof buildManifest> | undefined;
+  const record = async (id: string, result: unknown) => {
+    await saveDocument(sql, "scenario", id, result, new Date().toISOString().slice(0, 19) + "Z", "scenario");
+    journal = journalKeep === undefined ? journal + 1 : await trimJournal(sql, journalKeep);
+  };
   const server = createServer({ headersTimeout: 15_000, requestTimeout: 60_000 }, async (request, response) => {
     try {
       const url = URL.parse(request.url ?? "/", "http://127.0.0.1");
@@ -172,8 +186,7 @@ export async function start(options?: { host?: string; port?: number; databaseUr
         const id = run[1];
         if (id === "cross") {
           const result = runCrossScenario();
-          await saveDocument(sql, "scenario", "cross", result, new Date().toISOString().slice(0, 19) + "Z", "scenario");
-          journal += 1;
+          await record("cross", result);
           send(response, result.ok ? 200 : 422, result, "application/json; charset=utf-8", mode);
           return;
         }
@@ -182,8 +195,7 @@ export async function start(options?: { host?: string; port?: number; databaseUr
           return;
         }
         const report = runProfile(id as (typeof PROFILE_IDS)[number]);
-        await saveDocument(sql, "scenario", id, report, new Date().toISOString().slice(0, 19) + "Z", "scenario");
-        journal += 1;
+        await record(id, report);
         send(response, 200, report, "application/json; charset=utf-8", mode);
         return;
       }
@@ -213,7 +225,7 @@ export async function start(options?: { host?: string; port?: number; databaseUr
     }
   });
   try {
-    journal = await journalLength(sql);
+    journal = journalKeep === undefined ? await journalLength(sql) : await trimJournal(sql, journalKeep);
     server.listen(port, host);
     await once(server, "listening");
   } catch (error) {

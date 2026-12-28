@@ -90,6 +90,9 @@ PARAMS: dict[str, tuple[str, ...]] = {
     "deadlineNotPassed": (),
     "domainScopeMatch": ("fields",),
 }
+OPTIONAL_PARAMS: dict[str, tuple[str, ...]] = {
+    "evidenceFresh": ("everyNode",),
+}
 
 
 def _safe_integer(value: Any) -> bool:
@@ -122,7 +125,7 @@ def _check_params(rule: dict[str, Any]) -> None:
     predicate, params = rule["predicate"], rule["params"]
     if predicate not in PARAMS:
         raise PolicyError("UNKNOWN_PREDICATE", predicate)
-    if any(key not in PARAMS[predicate] for key in params):
+    if any(key not in PARAMS[predicate] + OPTIONAL_PARAMS.get(predicate, ()) for key in params):
         raise PolicyError("UNKNOWN_FIELD", f"unknown param of {predicate}")
     if any(key not in params for key in PARAMS[predicate]):
         raise PolicyError("SCHEMA_INVALID", f"missing param of {predicate}")
@@ -188,16 +191,21 @@ def _status_rule(case: dict[str, Any], forbidden: set[str]) -> tuple[str, str]:
     return "pass", "OK"
 
 
-def _fresh_rule(case: dict[str, Any], max_age: Any) -> tuple[str, str]:
+def _fresh_rule(case: dict[str, Any], max_age: Any, every_node: Any) -> tuple[str, str]:
     if not _safe_integer(max_age) or max_age < 0:
         raise PolicyError("SCHEMA_INVALID", "maxAgeSeconds")
-    stamped = [node["capturedAt"] for node in case["graph"]["nodes"] if node.get("capturedAt")]
+    if not isinstance(every_node, bool):
+        raise PolicyError("SCHEMA_INVALID", "everyNode")
+    nodes = case["graph"]["nodes"]
+    stamped = [node["capturedAt"] for node in nodes if node.get("capturedAt")]
     if not stamped:
         return "indeterminate", "EVIDENCE_UNAVAILABLE"
     for captured_at in stamped:
         age = _seconds(case["evaluationTime"]) - _seconds(captured_at)
         if age < 0 or age > max_age:
             return "deny", "EVIDENCE_STALE"
+    if every_node and len(stamped) < len(nodes):
+        return "indeterminate", "EVIDENCE_UNAVAILABLE"
     return "pass", "OK"
 
 
@@ -229,7 +237,7 @@ def _rule(rule: dict[str, Any], case: dict[str, Any], cyclic: bool, depth: int) 
     if predicate == "statusNotIn":
         return _status_rule(case, set(_strings(params, "forbidden")))
     if predicate == "evidenceFresh":
-        return _fresh_rule(case, params["maxAgeSeconds"])
+        return _fresh_rule(case, params["maxAgeSeconds"], params.get("everyNode", False))
     if predicate == "fieldEquals":
         field, equals = params["field"], params["equals"]
         if not isinstance(field, str) or not isinstance(equals, str):

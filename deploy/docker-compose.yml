@@ -26,7 +26,7 @@ services:
       - pgdata:/var/lib/postgresql/data
 
   anvil-a:
-    image: ghcr.io/foundry-rs/foundry:stable
+    image: ghcr.io/foundry-rs/foundry:v1.8.5
     restart: unless-stopped
     ports:
       - "127.0.0.1:8545:8545"
@@ -36,7 +36,7 @@ services:
     command: ["anvil --host 0.0.0.0 --port 8545 --chain-id 31337"]
 
   anvil-b:
-    image: ghcr.io/foundry-rs/foundry:stable
+    image: ghcr.io/foundry-rs/foundry:v1.8.5
     restart: unless-stopped
     ports:
       - "127.0.0.1:8546:8545"
@@ -58,6 +58,14 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
+    # The process runs as the user `node`. It stores everything in Postgres and writes temporary files only.
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -72,6 +80,18 @@ services:
       CHAIN_A_ID: "31337"
       CHAIN_B_RPC: http://anvil-b:8545
       PAPER_TEST_ONLY: "1"
+      # Optional. An empty value counts as not set. See docs/operations.md and docs/interop/README.md.
+      RWAIX_JOURNAL_KEEP: ${RWAIX_JOURNAL_KEEP:-}
+      RWAIX_VC_ISSUE_TOKEN: ${RWAIX_VC_ISSUE_TOKEN:-}
+      RWAIX_VC_OPEN_ISSUER: ${RWAIX_VC_OPEN_ISSUER:-}
+      RWAIX_VC_TRUSTED_ISSUERS: ${RWAIX_VC_TRUSTED_ISSUERS:-}
+      RWAIX_VC_FETCH: ${RWAIX_VC_FETCH:-}
+      RWAIX_VC_FETCH_ORIGINS: ${RWAIX_VC_FETCH_ORIGINS:-}
+      RWAIX_VC_CHECK_STATUS: ${RWAIX_VC_CHECK_STATUS:-}
+      RWAIX_VC_CHECK_MEDIA_TYPE: ${RWAIX_VC_CHECK_MEDIA_TYPE:-}
+      RWAIX_VC_REQUESTS_PER_MINUTE: ${RWAIX_VC_REQUESTS_PER_MINUTE:-}
+      RWAIX_VC_CLIENT_ADDRESS_HEADER: ${RWAIX_VC_CLIENT_ADDRESS_HEADER:-}
+      RWAIX_VC_WORKER_TIMEOUT_MS: ${RWAIX_VC_WORKER_TIMEOUT_MS:-}
     ports:
       - "127.0.0.1:8787:8787"
     healthcheck:

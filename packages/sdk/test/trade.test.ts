@@ -104,3 +104,21 @@ test("a reorg notice can be retried like any other event", () => {
   const applied = trades.submit(notice, "provider");
   assert.deepEqual(trades.submit(notice, "provider"), applied);
 });
+
+test("a stream that is named after a signer takes events of that signer only", () => {
+  const { trades } = book();
+  trades.open(envelope("t1", ["o1"]));
+  const mine = `p256:02${"a".repeat(64)}`;
+  const theirs = `p256:02${"b".repeat(64)}`;
+  const streamId = `${mine}:deliveries`;
+  for (const sequence of ["1", "2"]) {
+    assert.throws(() => trades.submit(event({ eventId: "grab", actor: theirs, streamId, sequence }), theirs), error("UNAUTHORIZED"));
+  }
+  assert.equal(trades.submit(event({ actor: mine, streamId }), mine).status, "APPLIED");
+
+  // Parties can still share any other stream.
+  const first = event({ eventId: "s1", actor: theirs, streamId: "shared" });
+  trades.submit(first, theirs);
+  const second = event({ eventId: "s2", actor: mine, streamId: "shared", sequence: "2", prevEventDigest: recorded(first) });
+  assert.equal(trades.submit(second, mine).status, "APPLIED");
+});

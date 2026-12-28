@@ -1,4 +1,4 @@
-FROM ghcr.io/foundry-rs/foundry:stable
+FROM ghcr.io/foundry-rs/foundry:v1.8.5
 
 # The image's USER is foundry (uid 1000). COPY still runs as root, so without
 # --chown the tree is root-owned and `forge install` cannot write foundry.lock.

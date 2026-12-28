@@ -38,7 +38,7 @@ Chinese: [README.zh-CN.md](README.zh-CN.md).
 | `scripts/demo-flow.ts` | Section 26 NFT walkthrough |
 | `docs/spec` | Whitepaper 2026-10-12 Chinese text, the v6.4 texts it supersedes, and the changelogs |
 | `deploy/docker-compose.yml` | Postgres, two Anvil chains, deploy, API, UI |
-| `docs/operations.md` | Install, health, backup, indexer, bridge limits |
+| `docs/operations.md` | Install, container, image versions, health, backup, indexer, bridge limits |
 | `docs/signing-domain.md` | Signing, canonicalization, nonce, time |
 | `docs/recovery-runbook.md` | Pause, reorg, unknown payment, key compromise |
 
@@ -62,7 +62,7 @@ Three ledgers stay separate and are linked only by business ids (`tradeId`, `obl
 | DID (`did:key`, `did:web`) and JWS verifiable credentials | Implemented. Not the full JSON-LD VC data model |
 | Account recovery (threshold, delay, freeze) | Implemented. Recovery does not move assets or restore credentials |
 | Constrained agent budgets | Implemented. Child grants only narrow |
-| Local ERC-4337-shaped account | Forge test on a local entrypoint. Not the canonical bundler, and not called by the HTTP executor |
+| Local ERC-4337-shaped account | Forge test on a local entrypoint. `ScopedAccount` limits its session key to one function. Not the canonical bundler, and not called by the HTTP executor |
 | Local two-chain lock/mint | Forge test plus compose deploy. Not a production bridge and not a light client |
 | Python kernel verifier | Implements every policy rule and passes the shared canonical, policy, SD-JWT, and status vectors. It does not run Groth16 |
 | Custody, real payment rails, ERC-5484 certification | 未评测 |
@@ -80,9 +80,32 @@ Three ledgers stay separate and are linked only by business ids (`tradeId`, `obl
 
 Policy decisions are `ALLOW`, `DENY`, or `INDETERMINATE`. Missing evidence is `INDETERMINATE`, not `ALLOW`. A cycle is `DENY`. Depth, node, edge, and timeout budgets fail closed and do not issue an ALLOW receipt. Unknown required fields are rejected. Optional registered extensions are kept.
 
+### Checked evidence
+
+By default, a receipt says that a decision follows from the evidence that the caller supplied. It does not say that this evidence is true. A service with the option `checkedEvidence` signs receipts only for evidence that it has checked itself:
+
+```ts
+new ReferenceService({
+  verifier, // a key that only this service uses, because its receipts look the same
+  clock, // a real clock; the default is a manual one for tests
+  checkedEvidence: { issuerKeys: (did) => issuerKeys(localResolver(documents), did) },
+});
+```
+
+- Every credential in the graph has been submitted with the signature of its issuer, and `issuerKeys` still returns the key that signed it. It is about the subject of the evaluation, valid at that time, and contains what its node says. The time on the node is not later than the `validFrom` that the issuer signed. If the policy compares a claim with the terms (`domainScopeMatch`), the node cannot leave that claim out.
+- For every other node, the controller named in it has submitted exactly this graph. The controller has to be a signer reference (`p256:…`).
+- If the object is bound to a subject, it is this one. The statuses are the ones this service has recorded, and the evaluation time is within five minutes of the clock.
+- `prepareIntent` refuses receipts that were signed without this check.
+
+The service does not check whether evidence is missing, whether edges between two credentials are true, or the `statusRef` inside a credential. An observation only shows what its controller says, and the caller can be that controller. The caller still chooses the policy and the terms, so compare `policyDigest` with the policy that you expect.
+
+If you turn this option on for an existing service, change its verifier key as well. Receipts from before look the same, and repeating an old request returns the old receipt.
+
+Other rules are stricter only if you use them. `evidenceFresh` with `everyNode: true` needs a time on every node. Without it, a caller can leave out the time of an old credential, also with `checkedEvidence`. `proposeReward` records a claim that a `REWARD_APPROVER` decides about, while `submitReward` approves in one step.
+
 ## Run the tests
 
-Requirements: Node.js 22, pnpm 10.33.3 (`packageManager` in the root `package.json`). Foundry is required only for the contract job.
+Requirements: Node.js 22.12 or a later 22, pnpm 10.33.3 (`packageManager` in the root `package.json`). Foundry is required only for the contract job.
 
 ```bash
 pnpm install --frozen-lockfile

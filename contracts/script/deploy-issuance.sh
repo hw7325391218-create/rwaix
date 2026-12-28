@@ -87,7 +87,9 @@ if [[ ! "$ADMIN" =~ ^0x[0-9a-fA-F]{40}$ ]]; then
   exit 2
 fi
 
-CHAIN_ID="$(cast chain-id --rpc-url "$RPC")"
+# "issuance" is the name of this URL in foundry.toml. The URL itself stays off the command lines.
+export RWAIX_RPC_URL="$RPC"
+CHAIN_ID="$(cast chain-id --rpc-url issuance)"
 if [[ "$CHAIN_ID" != "$EXPECT_CHAIN" ]]; then
   echo "RPC chain id ${CHAIN_ID} does not match ${NETWORK} (${EXPECT_CHAIN})" >&2
   exit 2
@@ -101,13 +103,13 @@ estimate_one() {
   bytecode="$(forge inspect "$name" bytecode)"
   args="$(cast abi-encode "constructor(address)" "$ADMIN")"
   data="${bytecode}${args#0x}"
-  gas="$(cast estimate --rpc-url "$RPC" --from "$ADMIN" --create "$data")"
+  gas="$(cast estimate --rpc-url issuance --from "$ADMIN" --create "$data")"
   echo "$gas"
 }
 
 TOKEN_GAS="$(estimate_one RwaixToken)"
 DCNFT_GAS="$(estimate_one RwaixDcnft)"
-GAS_PRICE="$(cast gas-price --rpc-url "$RPC")"
+GAS_PRICE="$(cast gas-price --rpc-url issuance)"
 TOTAL_GAS=$((TOKEN_GAS + DCNFT_GAS))
 # shellcheck disable=SC2046
 COST_WEI=$(python3 - <<PY
@@ -159,7 +161,7 @@ fi
 
 echo "Broadcasting through the hardware wallet. Confirm each transaction on the device. This process does not hold the key."
 forge script script/DeployIssuance.s.sol \
-  --rpc-url "$RPC" \
+  --rpc-url issuance \
   --broadcast \
   --slow \
   "${SIGNER[@]}"

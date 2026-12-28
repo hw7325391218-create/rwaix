@@ -70,3 +70,24 @@ test("grants need a real expiry and freezing one stops everything delegated from
   book.confirm("before");
   assert.equal(book.used("g3"), 1n);
 });
+
+test("an unknown reservation ends once it is known whether the amount was spent", () => {
+  const book = new BudgetLedger();
+  book.open({
+    grantId: "g1", controller: "org", agent: "agent-1", tools: ["render"], payees: ["provider"],
+    assets: ["USD_TEST"], cap: 100n, expiry: "2026-12-01T00:00:00Z", allowRedelegate: false,
+  });
+  for (const opId of ["spent", "failed"]) {
+    book.reserve({ grantId: "g1", opId, tool: "render", payee: "provider", asset: "USD_TEST", amount: 30n, now: "2026-10-11T00:00:00Z" });
+    assert.throws(() => book.resolveUnknown(opId, false), { name: "ProtocolError", code: "STATE_CONFLICT" });
+    book.markUnknown(opId);
+  }
+  book.resolveUnknown("spent", true);
+  assert.equal(book.used("g1"), 60n);
+  book.resolveUnknown("failed", false);
+  assert.equal(book.used("g1"), 30n);
+  for (const opId of ["spent", "failed"]) {
+    assert.throws(() => book.resolveUnknown(opId, false), { name: "ProtocolError", code: "STATE_CONFLICT" });
+  }
+  assert.equal(book.used("g1"), 30n);
+});

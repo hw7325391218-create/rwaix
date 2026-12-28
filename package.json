@@ -6,11 +6,11 @@
   "description": "Paper/test reference for the RWAIX trust and transaction proposal (whitepaper 2026-10-12). Not a standard, not production, not certified. Mainnet deploy is opt-in and does not mint.",
   "packageManager": "pnpm@10.33.3",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.12"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --import tsx --test --test-concurrency=1 --test-force-exit packages/*/test/*.test.ts",
+    "test": "node --import tsx --test --test-concurrency=1 --test-timeout=300000 packages/*/test/*.test.ts",
     "start": "tsx packages/server/src/main.ts",
     "conformance": "node --import tsx packages/conformance/src/run.ts",
     "acceptance": "tsx packages/acceptance/src/run.ts",

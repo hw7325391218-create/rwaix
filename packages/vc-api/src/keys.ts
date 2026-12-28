@@ -48,6 +48,17 @@ interface Issuers {
   ecdsa: IssuerProfile;
 }
 
+const EDDSA_TEST_SEED = sha256(new TextEncoder().encode("rwaix-ed25519-v1:vc-api-eddsa"));
+const ECDSA_TEST_KEY = "vc-api-ecdsa-p256";
+
+let testIssuers: Set<string> | undefined;
+
+/** Whether anyone can derive the private key of this issuer from the seeds above. */
+export function isPublicTestIssuer(did: string): boolean {
+  testIssuers ??= new Set([didKeyEd25519(ed25519.getPublicKey(EDDSA_TEST_SEED)), didKey(keyFromSeed(ECDSA_TEST_KEY).publicKey)]);
+  return testIssuers.has(did);
+}
+
 let loaded: { from: string; issuers: Issuers } | undefined;
 
 /** Issuer profiles for the current environment. Keys are derived again only when the variables change. */
@@ -58,7 +69,7 @@ export async function loadIssuers(): Promise<Issuers> {
 }
 
 async function deriveIssuers(): Promise<Issuers> {
-  const edSeed = hexKey("RWAIX_VC_EDDSA_SEED_HEX") ?? sha256(new TextEncoder().encode("rwaix-ed25519-v1:vc-api-eddsa"));
+  const edSeed = hexKey("RWAIX_VC_EDDSA_SEED_HEX") ?? EDDSA_TEST_SEED;
   const edPublic = ed25519.getPublicKey(edSeed);
   const edDid = didKeyEd25519(edPublic);
   const edPublicMultibase = edDid.slice("did:key:".length);
@@ -81,7 +92,7 @@ async function deriveIssuers(): Promise<Issuers> {
   if (injectedP256 && !p256Curve.utils.isValidPrivateKey(injectedP256)) throw new Error("RWAIX_VC_ECDSA_KEY_HEX is not a valid P-256 key");
   const p256 = injectedP256
     ? { privateKey: injectedP256, publicKey: p256Curve.getPublicKey(injectedP256, true) }
-    : keyFromSeed("vc-api-ecdsa-p256");
+    : keyFromSeed(ECDSA_TEST_KEY);
   const p256Did = didKey(p256.publicKey);
   const p256PublicMultibase = p256Did.slice("did:key:".length);
   const p256Secret = new Uint8Array(2 + p256.privateKey.length);

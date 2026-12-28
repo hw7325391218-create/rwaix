@@ -73,7 +73,7 @@ function parseAmount(value: string | bigint): bigint {
  * Network fee, bond, and reward ledger. Rights distributions are rejected here
  * so a fee path cannot settle a series-rights obligation.
  * Coverage counts discharged, executed-but-unattributed, and still-live pending
- * attempts. OUTCOME_UNKNOWN stays inside that sum.
+ * attempts. OUTCOME_UNKNOWN stays inside that sum until it is resolved.
  */
 export class NetworkLedger {
   readonly assets = new Map<string, AssetRecord>();
@@ -147,6 +147,9 @@ export class NetworkLedger {
     if (this.coverage(account.obligationId) + amount > account.approved) {
       throw new ProtocolError("OVERSPEND", "confirmed plus still-live payments would exceed the approved amount");
     }
+    // Several attempts may share a quote, but together they stay within the amount that was accepted.
+    const quote = this.quoteOf(input);
+    if (quote && quote.consumed + amount > quote.maxDebit) throw new ProtocolError("OVERSPEND", "the quote is used up");
     const attempt: PaymentAttempt = {
       paymentAttemptId: input.paymentAttemptId,
       obligationId: account.obligationId,
@@ -156,15 +159,17 @@ export class NetworkLedger {
       fundsReceiptState: "NONE",
       dischargeState: "NONE",
       outcome: "NONE",
-      ...(input.quoteId ? { quoteId: input.quoteId } : {}),
+      ...(input.quoteId === undefined ? {} : { quoteId: input.quoteId }),
     };
     this.attempts.set(attempt.paymentAttemptId, attempt);
+    if (quote) quote.consumed += amount;
     return attempt;
   }
 
   markUnknown(paymentAttemptId: string): PaymentAttempt {
     const attempt = this.mustAttempt(paymentAttemptId);
-    if (attempt.outcome === "FAILED_CONFIRMED" || attempt.fundsReceiptState === "ATTRIBUTED") {
+    // An unknown payment can be resolved as failed, and a confirmed one must never release its coverage.
+    if (attempt.outcome === "FAILED_CONFIRMED" || attempt.outcome === "CONFIRMED_EXECUTION" || attempt.fundsReceiptState === "ATTRIBUTED") {
       throw new ProtocolError("STATE_CONFLICT", "attempt can no longer become unknown");
     }
     attempt.outcome = "OUTCOME_UNKNOWN";
@@ -192,6 +197,27 @@ export class NetworkLedger {
     if (attempt.outcome === "CONFIRMED_EXECUTION") {
       throw new ProtocolError("STATE_CONFLICT", "a confirmed execution is not a failure and does not release coverage");
     }
+    return this.fail(attempt);
+  }
+
+  /**
+   * Records what became of an unknown payment, after the original transaction has been looked up.
+   * This takes a role of its own, because a wrong answer lets the same obligation be paid twice.
+   */
+  resolveUnknown(paymentAttemptId: string, outcome: "CONFIRMED_EXECUTION" | "FAILED_CONFIRMED", role: string): PaymentAttempt {
+    if (role !== "OUTCOME_RESOLVER") throw new ProtocolError("UNAUTHORIZED", "resolving an unknown outcome requires OUTCOME_RESOLVER");
+    const attempt = this.mustAttempt(paymentAttemptId);
+    if (attempt.outcome !== "OUTCOME_UNKNOWN") throw new ProtocolError("STATE_CONFLICT", "the outcome of this attempt is not unknown");
+    if (outcome === "CONFIRMED_EXECUTION") return this.confirmExecution(paymentAttemptId);
+    attempt.fundsReceiptState = "NONE";
+    return this.fail(attempt);
+  }
+
+  /** Releases the coverage, and gives the amount back to the quote it came from. Repeating it changes nothing. */
+  private fail(attempt: PaymentAttempt): PaymentAttempt {
+    if (attempt.outcome === "FAILED_CONFIRMED") return attempt;
+    const quote = this.quoteOf(attempt);
+    if (quote) quote.consumed -= attempt.amount;
     attempt.outcome = "FAILED_CONFIRMED";
     attempt.instructionState = "FAILED_CONFIRMED";
     return attempt;
@@ -229,7 +255,12 @@ export class NetworkLedger {
     if (now > quote.expiry) throw new ProtocolError("QUOTE_EXPIRED", "quote expired before acceptance");
     if (quote.settledAmount > quote.maxDebit) throw new ProtocolError("PRICE_DEVIATION", "settled amount exceeds max debit");
     if (this.quotes.has(quote.quoteId)) throw new ProtocolError("STATE_CONFLICT", "quote exists");
-    const stored: QuoteRecord = { ...quote, consumed: 0n, accepted: true };
+    // Attempts can name a quote before it is accepted, and they count as well.
+    let consumed = 0n;
+    for (const attempt of this.attempts.values()) {
+      if (attempt.quoteId === quote.quoteId && attempt.outcome !== "FAILED_CONFIRMED") consumed += attempt.amount;
+    }
+    const stored: QuoteRecord = { ...quote, consumed, accepted: true };
     this.quotes.set(quote.quoteId, stored);
     return stored;
   }
@@ -248,7 +279,6 @@ export class NetworkLedger {
       amount: quote.settledAmount,
       quoteId,
     });
-    quote.consumed += quote.settledAmount;
     return { quote, attempt };
   }
 
@@ -288,24 +318,40 @@ export class NetworkLedger {
     this.budgets.set(period, { cap, allocated: current?.allocated ?? 0n });
   }
 
+  /** Submits and approves a claim in one step. The caller has checked the approval. Otherwise use `proposeReward`. */
   submitReward(record: Omit<RewardRecord, "state">): RewardRecord {
-    parseAmount(record.amount);
-    if (this.rewards.has(record.claimId)) throw new ProtocolError("DUPLICATE_REWARD", "claim id already exists");
-    const key = `${record.serviceId}|${record.provider}|${record.budgetPeriod}`;
-    if (this.rewardKeys.has(key)) throw new ProtocolError("DUPLICATE_REWARD", "service, provider, and period already have a claim");
-    const budget = this.budgets.get(record.budgetPeriod);
-    if (!budget) throw new ProtocolError("NOT_FOUND", "reward budget");
-    if (budget.allocated + record.amount > budget.cap) throw new ProtocolError("OVERSPEND", "reward budget");
-    budget.allocated += record.amount;
-    this.rewardKeys.add(key);
+    this.assertNewClaim(record);
+    this.allocateReward(record);
     const stored: RewardRecord = { ...record, state: "APPROVED" };
     this.rewards.set(record.claimId, stored);
     return stored;
   }
 
-  claimReward(claimId: string): RewardRecord {
-    const reward = this.rewards.get(claimId);
-    if (!reward) throw new ProtocolError("NOT_FOUND", claimId);
+  /** Records a claim that `approveReward` or `rejectReward` decides about. It does not use the budget yet. */
+  proposeReward(record: Omit<RewardRecord, "state">): RewardRecord {
+    this.assertNewClaim(record);
+    const stored: RewardRecord = { ...record, state: "SUBMITTED" };
+    this.rewards.set(record.claimId, stored);
+    return stored;
+  }
+
+  approveReward(claimId: string, role: string): RewardRecord {
+    const reward = this.proposedReward(claimId, role);
+    this.allocateReward(reward);
+    reward.state = "APPROVED";
+    return reward;
+  }
+
+  rejectReward(claimId: string, role: string): RewardRecord {
+    const reward = this.proposedReward(claimId, role);
+    reward.state = "REJECTED";
+    return reward;
+  }
+
+  /** With a `claimant`, only the provider of the reward can claim it. */
+  claimReward(claimId: string, claimant?: string): RewardRecord {
+    const reward = this.mustReward(claimId);
+    if (claimant !== undefined && claimant !== reward.provider) throw new ProtocolError("UNAUTHORIZED", "only the provider can claim this reward");
     if (reward.state === "CLAIMED") throw new ProtocolError("DUPLICATE_REWARD", "already claimed");
     if (reward.state !== "APPROVED" && reward.state !== "CLAIMABLE") throw new ProtocolError("STATE_CONFLICT", reward.state);
     reward.state = "CLAIMED";
@@ -355,10 +401,42 @@ export class NetworkLedger {
     return sum;
   }
 
+  private assertNewClaim(record: Omit<RewardRecord, "state">): void {
+    parseAmount(record.amount);
+    if (this.rewards.has(record.claimId)) throw new ProtocolError("DUPLICATE_REWARD", "claim id already exists");
+  }
+
+  private allocateReward(record: Omit<RewardRecord, "state">): void {
+    const key = `${record.serviceId}|${record.provider}|${record.budgetPeriod}`;
+    if (this.rewardKeys.has(key)) throw new ProtocolError("DUPLICATE_REWARD", "service, provider, and period already have a claim");
+    const budget = this.budgets.get(record.budgetPeriod);
+    if (!budget) throw new ProtocolError("NOT_FOUND", "reward budget");
+    if (budget.allocated + record.amount > budget.cap) throw new ProtocolError("OVERSPEND", "reward budget");
+    budget.allocated += record.amount;
+    this.rewardKeys.add(key);
+  }
+
+  private proposedReward(claimId: string, role: string): RewardRecord {
+    if (role !== "REWARD_APPROVER") throw new ProtocolError("UNAUTHORIZED", "deciding about a reward requires REWARD_APPROVER");
+    const reward = this.mustReward(claimId);
+    if (reward.state !== "SUBMITTED") throw new ProtocolError("STATE_CONFLICT", reward.state);
+    return reward;
+  }
+
+  private mustReward(id: string): RewardRecord {
+    const found = this.rewards.get(id);
+    if (!found) throw new ProtocolError("NOT_FOUND", id);
+    return found;
+  }
+
   private mustAttempt(id: string): PaymentAttempt {
     const found = this.attempts.get(id);
     if (!found) throw new ProtocolError("NOT_FOUND", id);
     return found;
+  }
+
+  private quoteOf({ quoteId }: { quoteId?: string }): QuoteRecord | undefined {
+    return quoteId === undefined ? undefined : this.quotes.get(quoteId);
   }
 
   private mustQuote(id: string): QuoteRecord {
@@ -398,7 +476,12 @@ export class NetworkLedger {
     for (const item of raw.obligations) this.obligations.set(item.obligationId, { ...item, approved: BigInt(item.approved) });
     for (const item of raw.attempts) this.attempts.set(item.paymentAttemptId, { ...item, amount: BigInt(item.amount) });
     for (const item of raw.quotes) {
-      this.quotes.set(item.quoteId, { ...item, maxDebit: BigInt(item.maxDebit), settledAmount: BigInt(item.settledAmount), consumed: BigInt(item.consumed) });
+      this.quotes.set(item.quoteId, { ...item, maxDebit: BigInt(item.maxDebit), settledAmount: BigInt(item.settledAmount), consumed: 0n });
+    }
+    // Count again what is in use, because older snapshots never gave the amount of a failed attempt back.
+    for (const attempt of this.attempts.values()) {
+      const quote = this.quoteOf(attempt);
+      if (quote && attempt.outcome !== "FAILED_CONFIRMED") quote.consumed += attempt.amount;
     }
     for (const item of raw.bonds) this.bonds.set(item.bondId, { ...item, lockedAmount: BigInt(item.lockedAmount) });
     for (const item of raw.rewards) this.rewards.set(item.claimId, { ...item, amount: BigInt(item.amount) });

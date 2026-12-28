@@ -91,6 +91,12 @@ export async function loadDocument<T>(sql: Sql, collection: string, docId: strin
   return rows[0]?.body;
 }
 
+/** Deletes all but the newest journal entries and returns how many are left. The documents stay. */
+export async function trimJournal(sql: Sql, keep: number): Promise<number> {
+  await sql.query("DELETE FROM journal WHERE seq <= (SELECT seq FROM journal ORDER BY seq DESC OFFSET $1 LIMIT 1)", [keep]);
+  return journalLength(sql);
+}
+
 export async function journalLength(sql: Sql): Promise<number> {
   const rows = await sql.query<{ count: string }>("SELECT count(*)::text AS count FROM journal");
   return Number(rows[0]?.count ?? 0);
