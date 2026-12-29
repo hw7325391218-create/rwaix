@@ -19,13 +19,13 @@
     "@digitalbazaar/multikey-context": "2.0.1",
     "@digitalbazaar/vc": "7.3.0",
     "@digitalcredentials/did-context": "1.0.0",
-    "@noble/curves": "1.9.7",
-    "@noble/hashes": "1.8.0",
+    "@noble/curves": "1.9.8",
+    "@noble/hashes": "1.8.2",
     "@rwaix/identity": "workspace:*",
     "@rwaix/protocol": "workspace:*",
     "@rwaix/status-list": "workspace:*",
     "jsonld": "9.0.0",
     "jsonld-signatures": "11.6.0",
-    "tsx": "^4.23.16"
+    "tsx": "^4.23.18"
   }
 }
